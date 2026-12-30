@@ -38,33 +38,8 @@ export const authService = {
    * Helper to verify if an email belongs to the developer super admins
    */
   isSuperAdmin(input: any): boolean {
-    if (!input) return false;
-    
-    const whitelisted = [
-      'sudhishkenth@gmail.com',
-      'nasasabraish@gmail.com'
-    ];
-    
-    if (typeof input === 'string') {
-      const cleanStr = input.toLowerCase().trim();
-      return whitelisted.some(adminEmail => {
-        const cleanAdmin = adminEmail.toLowerCase().trim();
-        return cleanStr === cleanAdmin || cleanStr.includes(cleanAdmin);
-      });
-    }
-
-    const email = (input.email || '').toLowerCase().trim();
-    const id = (input.id || '').toLowerCase().trim();
-    const username = (input.username || '').toLowerCase().trim();
-
-    return whitelisted.some(adminEmail => {
-      const cleanAdmin = adminEmail.toLowerCase().trim();
-      return (
-        email.includes(cleanAdmin) ||
-        id.includes(cleanAdmin) ||
-        username.includes(cleanAdmin)
-      );
-    });
+    const email = typeof input === 'string' ? input : input?.email || input?.username;
+    return !!email && LICENSING_CONFIG.superAdmins.includes(email.trim().toLowerCase());
   },
 
   /**

@@ -1,110 +1,75 @@
-import { db } from '../../lib/firebase';
-import { collection, doc, getDoc, getDocs, updateDoc, setDoc, query, where, deleteDoc } from 'firebase/firestore';
-import { PaymentRequest, LicenseData, SuperAdminStats, UserSubscriptionInfo } from './types';
-import { licenseService } from './licenseService';
+import { db, auth } from '../../lib/firebase';
+import { collection, doc, getDocsFromServer, query, where, runTransaction, deleteField } from 'firebase/firestore';
+import type { PaymentRequest, LicenseData, SuperAdminStats, UserSubscriptionInfo } from './types';
+import { clearVerified, licenseService } from './licenseService';
 import { emailService } from './emailService';
-import { paymentService } from './paymentService';
+import { administrator, issue, normalize, verify } from './policy';
+
+function adminStore(expected?: string) {
+  const session = auth?.currentUser;
+  if (!db || !session?.emailVerified || !session.email || !administrator(session.email) ||
+      (expected && normalize(expected) !== normalize(session.email)))
+    throw Error('Sign in with a verified administrator account.');
+  return db;
+}
+
+async function review(id: string, reviewer: string, reason?: string) {
+  const store = adminStore(reviewer);
+  const key = licenseService.generateSecureKey();
+  return runTransaction(store,async tx => {
+    const ref = doc(store,'payment_requests',id);
+    const request = (await tx.get(ref)).data() as PaymentRequest | undefined;
+    if (!request || request.id !== id || request.status !== 'Awaiting Approval')
+      throw Error('Payment is missing or already reviewed.');
+    const userRef = doc(store,'users',request.userUid);
+    const user = (await tx.get(userRef)).data();
+    if (!user || user.uid !== request.userUid || normalize(user.email) !== normalize(request.email) ||
+        (user.pendingPaymentId && user.pendingPaymentId !== id))
+      throw Error('Payment does not match this account.');
+    const audit = {reviewedBy:reviewer,reviewedAt:new Date().toISOString()};
+    const event = doc(store,'license_events',id);
+    if (reason !== undefined) {
+      if (!reason.trim()) throw Error('A rejection reason is required.');
+      tx.update(ref,{...audit,status:'Rejected',rejectionReason:reason});
+      tx.update(userRef,{pendingPaymentId:deleteField(),
+        ...(user.licenseStatus === 'Active' ? {} : {licenseStatus:'Rejected'})});
+      tx.set(event,{...audit,uid:user.uid,status:'Rejected'});
+      return {request,license:null};
+    }
+    const previous = user.licenseKey ? doc(store,'licenses',user.licenseKey) : null;
+    const prior = previous ? (await tx.get(previous)).data() as LicenseData | undefined : undefined;
+    const next = doc(store,'licenses',key);
+    if ((await tx.get(next)).exists()) throw Error('Key collision. Retry approval.');
+    const license = issue(request,key,prior);
+    if (previous && prior) tx.update(previous,{status:'Revoked',...audit});
+    tx.set(next,license);
+    tx.update(ref,{...audit,status:'Approved',licenseKey:key});
+    tx.update(userRef,{licenseStatus:'Active',planId:license.planId,licenseKey:key,
+      expiryDate:license.expiryDate ?? deleteField(),pendingPaymentId:deleteField(),
+      lastRenewalDate:license.activationDate,utrNumber:request.utrNumber});
+    tx.set(event,{...audit,uid:user.uid,status:'Approved',planId:license.planId,previousKey:user.licenseKey || null});
+    return {request,license};
+  });
+}
 
 export const adminService = {
-  /**
-   * Retrieves all users currently stored in the system (Firestore or localStorage fallback)
-   */
   async getUsersList(): Promise<UserSubscriptionInfo[]> {
-    const list: UserSubscriptionInfo[] = [];
-
-    // 1. Load from Firestore
-    if (db) {
-      try {
-        const querySnapshot = await getDocs(collection(db, 'users'));
-        querySnapshot.forEach((docSnap) => {
-          list.push(docSnap.data() as UserSubscriptionInfo);
-        });
-        if (list.length > 0) return list;
-      } catch (e) {
-        console.error("Failed to fetch users list from Firestore:", e);
-      }
-    }
-
-    // 2. Load from localStorage
-    try {
-      const saved = localStorage.getItem('obss-local-users');
-      if (saved) return JSON.parse(saved);
-    } catch {}
-
-    // Mock initial list if completely empty for offline evaluation
-    const mockUsersList: UserSubscriptionInfo[] = [
-      {
-        uid: 'uid-test1',
-        name: 'Sudhish Kenth',
-        email: 'sudhishkenth@gmail.com',
-        role: 'SuperAdmin',
-        licenseStatus: 'Active',
-        planId: 'lifetime',
-        licenseKey: 'OBSS-A1B2-C3D4-E5F6',
-        registrationDate: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
-        lastRenewalDate: new Date(Date.now() - 25 * 24 * 60 * 60 * 1000).toISOString()
-      },
-      {
-        uid: 'uid-test2',
-        name: 'Nasa Sabraish',
-        email: 'nasasabraish@gmail.com',
-        role: 'SuperAdmin',
-        licenseStatus: 'Active',
-        planId: 'yearly',
-        licenseKey: 'OBSS-X9Y8-Z7W6-V5U4',
-        registrationDate: new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString(),
-        lastRenewalDate: new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString(),
-        expiryDate: new Date(Date.now() + 305 * 24 * 60 * 60 * 1000).toISOString()
-      },
-      {
-        uid: 'uid-test3',
-        name: 'Vijay Kumar',
-        email: 'vijay.kumar@gmail.com',
-        role: 'User',
-        licenseStatus: 'Unlicensed',
-        registrationDate: new Date().toISOString()
-      }
-    ];
-    this.saveUsersToLocal(mockUsersList);
-    return mockUsersList;
+    const store = adminStore();
+    const [users,licenses] = await Promise.all(['users','licenses'].map(name =>
+      getDocsFromServer(collection(store,name))));
+    const keys = new Map(licenses.docs.map(row => [row.id,row.data() as LicenseData]));
+    return users.docs.map(row => {
+      const info = row.data() as UserSubscriptionInfo;
+      return verify(info,keys.get(info.licenseKey || ''),row.id,info.email);
+    });
   },
 
-  /**
-   * Helper to write users list to local storage
-   */
-  saveUsersToLocal(users: UserSubscriptionInfo[]) {
-    try {
-      localStorage.setItem('obss-local-users', JSON.stringify(users));
-    } catch {}
-  },
-
-  /**
-   * Fetch all payment requests (Firestore or Local fallback)
-   */
   async getPaymentRequests(): Promise<PaymentRequest[]> {
-    const list: PaymentRequest[] = [];
-    if (db) {
-      try {
-        const querySnapshot = await getDocs(collection(db, 'payment_requests'));
-        querySnapshot.forEach((docSnap) => {
-          list.push(docSnap.data() as PaymentRequest);
-        });
-        if (list.length > 0) return list;
-      } catch (e) {
-        console.error("Failed to fetch payment requests from Firestore:", e);
-      }
-    }
-
-    return paymentService.getLocalRequests();
+    return (await getDocsFromServer(collection(adminStore(),'payment_requests'))).docs
+      .map(row => row.data() as PaymentRequest);
   },
 
-  /**
-   * Retrieves dashboard statistics by aggregating data
-   */
-  async getDashboardStats(): Promise<SuperAdminStats> {
-    const users = await this.getUsersList();
-    const payments = await this.getPaymentRequests();
-
+  async getDashboardStats(users: UserSubscriptionInfo[], payments: PaymentRequest[]): Promise<SuperAdminStats> {
     const totalUsers = users.length;
     const activeLicenses = users.filter(u => u.licenseStatus === 'Active').length;
     const expiredLicenses = users.filter(u => u.licenseStatus === 'Expired').length;
@@ -122,7 +87,7 @@ export const adminService = {
     const currentYear = new Date().getFullYear();
     const monthlyRevenue = approvedPayments
       .filter(p => {
-        const date = new Date(p.submittedTime);
+        const date = new Date(p.reviewedAt || p.submittedTime);
         return date.getMonth() === currentMonth && date.getFullYear() === currentYear;
       })
       .reduce((sum, p) => sum + p.amount, 0);
@@ -139,97 +104,9 @@ export const adminService = {
     };
   },
 
-  /**
-   * Approves a user's pending payment request
-   * 1. Generate active license key
-   * 2. Associate the key with user metadata
-   * 3. Update request status to Approved
-   * 4. Update user record to Active
-   * 5. Send License Key congratulations email
-   */
-  async approvePayment(requestId: string, adminEmail: string): Promise<void> {
-    let request: PaymentRequest | null = null;
-
-    // 1. Fetch request details
-    if (db) {
-      try {
-        const docSnap = await getDoc(doc(db, 'payment_requests', requestId));
-        if (docSnap.exists()) {
-          request = docSnap.data() as PaymentRequest;
-        }
-      } catch (e) {
-        console.error("Failed to read request from Firestore:", e);
-      }
-    }
-
-    if (!request) {
-      const localList = paymentService.getLocalRequests();
-      request = localList.find(r => r.id === requestId) || null;
-    }
-
-    if (!request) {
-      throw new Error(`Payment request with ID ${requestId} not found.`);
-    }
-
-    // 2. Generate license key
-    const license = await licenseService.createLicense(
-      request.userUid,
-      request.email,
-      request.planId
-    );
-
-    // 3. Update payment request status
-    request.status = 'Approved';
-    request.licenseKey = license.key;
-    request.reviewedBy = adminEmail;
-    request.reviewedAt = new Date().toISOString();
-
-    if (db) {
-      try {
-        await setDoc(doc(db, 'payment_requests', requestId), request);
-      } catch (e) {
-        console.error("Failed to update payment request in Firestore:", e);
-        paymentService.saveToLocalRequests(request);
-      }
-    } else {
-      paymentService.saveToLocalRequests(request);
-    }
-
-    // 4. Update user profile to active
-    const users = await this.getUsersList();
-    const userIndex = users.findIndex(u => u.uid === request!.userUid);
-    const updatedUser: UserSubscriptionInfo = {
-      uid: request.userUid,
-      email: request.email,
-      name: request.name,
-      role: (request.email === 'sudhishkenth@gmail.com' || request.email === 'nasasabraish@gmail.com') ? 'SuperAdmin' : 'User',
-      licenseStatus: 'Active',
-      planId: request.planId,
-      licenseKey: license.key,
-      expiryDate: license.expiryDate,
-      registrationDate: userIndex !== -1 ? users[userIndex].registrationDate : new Date().toISOString(),
-      lastRenewalDate: new Date().toISOString(),
-      utrNumber: request.utrNumber,
-      screenshotUrl: request.screenshotUrl
-    };
-
-    if (userIndex !== -1) {
-      users[userIndex] = updatedUser;
-    } else {
-      users.push(updatedUser);
-    }
-    
-    if (db) {
-      try {
-        await setDoc(doc(db, 'users', request.userUid), updatedUser);
-      } catch (e) {
-        console.error("Failed to update user in Firestore:", e);
-        this.saveUsersToLocal(users);
-      }
-    } else {
-      this.saveUsersToLocal(users);
-    }
-
+  async approvePayment(requestId: string, adminEmail: string) {
+    const {request,license} = await review(requestId,adminEmail);
+    if (!license) throw Error('No licence issued.');
     // 5. Send congratulations license email
     const planName = request.planId === 'lifetime' ? 'Lifetime Subscription' : 'Yearly Subscription';
     try {
@@ -246,83 +123,8 @@ export const adminService = {
     }
   },
 
-  /**
-   * Declines a user's pending payment request
-   * 1. Update request status to Rejected and save reason
-   * 2. Update user status to Rejected
-   * 3. Send email notifying user
-   */
-  async rejectPayment(requestId: string, reason: string, adminEmail: string): Promise<void> {
-    let request: PaymentRequest | null = null;
-
-    if (db) {
-      try {
-        const docSnap = await getDoc(doc(db, 'payment_requests', requestId));
-        if (docSnap.exists()) {
-          request = docSnap.data() as PaymentRequest;
-        }
-      } catch (e) {
-        console.error("Failed to read request from Firestore:", e);
-      }
-    }
-
-    if (!request) {
-      const localList = paymentService.getLocalRequests();
-      request = localList.find(r => r.id === requestId) || null;
-    }
-
-    if (!request) {
-      throw new Error(`Payment request with ID ${requestId} not found.`);
-    }
-
-    // Update request
-    request.status = 'Rejected';
-    request.rejectionReason = reason;
-    request.reviewedBy = adminEmail;
-    request.reviewedAt = new Date().toISOString();
-
-    if (db) {
-      try {
-        await setDoc(doc(db, 'payment_requests', requestId), request);
-      } catch (e) {
-        console.error("Failed to update request in Firestore:", e);
-        paymentService.saveToLocalRequests(request);
-      }
-    } else {
-      paymentService.saveToLocalRequests(request);
-    }
-
-    // Update user profile
-    const users = await this.getUsersList();
-    const userIndex = users.findIndex(u => u.uid === request!.userUid);
-    const updatedUser: UserSubscriptionInfo = {
-      uid: request.userUid,
-      email: request.email,
-      name: request.name,
-      role: (request.email === 'sudhishkenth@gmail.com' || request.email === 'nasasabraish@gmail.com') ? 'SuperAdmin' : 'User',
-      licenseStatus: 'Rejected',
-      registrationDate: userIndex !== -1 ? users[userIndex].registrationDate : new Date().toISOString(),
-      utrNumber: request.utrNumber,
-      screenshotUrl: request.screenshotUrl
-    };
-
-    if (userIndex !== -1) {
-      users[userIndex] = updatedUser;
-    } else {
-      users.push(updatedUser);
-    }
-
-    if (db) {
-      try {
-        await setDoc(doc(db, 'users', request.userUid), updatedUser);
-      } catch (e) {
-        console.error("Failed to update user in Firestore:", e);
-        this.saveUsersToLocal(users);
-      }
-    } else {
-      this.saveUsersToLocal(users);
-    }
-
+  async rejectPayment(requestId: string, reason: string, adminEmail: string) {
+    const {request} = await review(requestId,adminEmail,reason);
     // Send rejection notification email
     const planName = request.planId === 'lifetime' ? 'Lifetime Subscription' : 'Yearly Subscription';
     try {
@@ -337,93 +139,26 @@ export const adminService = {
     }
   },
 
-  /**
-   * Saves or registers a user when they sign in to track registration date and details
-   */
-  async registerUserOnLogin(uid: string, email: string, name: string, photoURL?: string): Promise<UserSubscriptionInfo> {
-    let existingUser: UserSubscriptionInfo | null = null;
-    const users = await this.getUsersList();
-
-    // Find if already exists
-    const idx = users.findIndex(u => u.uid === uid);
-    if (idx !== -1) {
-      existingUser = users[idx];
-      // update name or photo
-      existingUser.name = name;
-      existingUser.photoURL = photoURL || existingUser.photoURL;
-    } else {
-      // create new record
-      existingUser = {
-        uid,
-        email: email.toLowerCase(),
-        name,
-        photoURL,
-        role: (email.toLowerCase() === 'sudhishkenth@gmail.com' || email.toLowerCase() === 'nasasabraish@gmail.com') ? 'SuperAdmin' : 'User',
-        licenseStatus: 'Unlicensed',
-        registrationDate: new Date().toISOString()
-      };
-      users.push(existingUser);
-    }
-
-    // Save
-    if (db) {
-      try {
-        await setDoc(doc(db, 'users', uid), existingUser);
-      } catch (e) {
-        console.error("Failed to save registered user to Firestore:", e);
-        this.saveUsersToLocal(users);
+  async deleteUserAndLicense(uid: string) {
+    const store = adminStore();
+    const outstanding = await getDocsFromServer(query(collection(store,'payment_requests'),where('userUid','==',uid)));
+    const keys = await getDocsFromServer(query(collection(store,'licenses'),where('userUid','==',uid)));
+    const event = doc(collection(store,'license_events'));
+    await runTransaction(store,async tx => {
+      const ref = doc(store,'users',uid);
+      const account = (await tx.get(ref)).data();
+      if (!account) throw Error('User no longer exists.');
+      const ids = new Set(keys.docs.map(row => row.id));
+      if (account.licenseKey) ids.add(account.licenseKey);
+      const records = await Promise.all([...ids].map(id => tx.get(doc(store,'licenses',id))));
+      for (const record of records) {
+        if (record.exists() && record.data().userUid === uid) tx.update(record.ref,{status:'Revoked'});
       }
-    } else {
-      this.saveUsersToLocal(users);
-    }
-
-    return existingUser;
-  },
-
-  /**
-   * Completely removes a user profile and deletes their license from the database
-   */
-  async deleteUserAndLicense(uid: string): Promise<void> {
-    // 1. Delete from Firestore if db is available
-    if (db) {
-      try {
-        await deleteDoc(doc(db, 'users', uid));
-        
-        // Also delete any payment requests matching this user from Firestore
-        const q = query(collection(db, 'payment_requests'), where('userUid', '==', uid));
-        const querySnapshot = await getDocs(q);
-        for (const docSnap of querySnapshot.docs) {
-          await deleteDoc(doc(db, 'payment_requests', docSnap.id));
-        }
-      } catch (e) {
-        console.error("Failed to delete user and license from Firestore:", e);
-      }
-    }
-
-    // 2. Delete from local storage users list fallback
-    try {
-      const users = await this.getUsersList();
-      const updatedUsers = users.filter(u => u.uid !== uid);
-      this.saveUsersToLocal(updatedUsers);
-    } catch (e) {
-      console.error("Failed to update local storage users list:", e);
-    }
-
-    // 3. Delete from local payment requests backup fallback
-    try {
-      const localPayments = paymentService.getLocalRequests();
-      const updatedPayments = localPayments.filter(p => p.userUid !== uid);
-      paymentService.saveToLocalRequestsRaw(updatedPayments);
-    } catch (e) {
-      console.error("Failed to update local storage payment requests:", e);
-    }
-
-    // 4. Force clear key/status for this user in localStorage if we are running in their client
-    try {
-      localStorage.removeItem(`license_status_${uid}`);
-      localStorage.removeItem(`license_plan_${uid}`);
-      localStorage.removeItem(`license_key_${uid}`);
-      localStorage.removeItem(`license_expiry_${uid}`);
-    } catch {}
+      for (const payment of outstanding.docs) tx.delete(payment.ref);
+      if (account.pendingPaymentId) tx.delete(doc(store,'payment_requests',account.pendingPaymentId));
+      tx.set(event,{uid,status:'Revoked',reviewedAt:new Date().toISOString(),reviewedBy:auth!.currentUser!.email});
+      tx.delete(ref);
+    });
+    clearVerified(uid);
   }
 };

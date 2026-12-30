@@ -7,7 +7,6 @@ import { cn } from '../../lib/utils';
 import { LICENSING_CONFIG } from '../../services/licensing/config';
 import { paymentService } from '../../services/licensing/paymentService';
 import { licenseService } from '../../services/licensing/licenseService';
-import { emailService } from '../../services/licensing/emailService';
 import { SubscriptionPlanId } from '../../services/licensing/types';
 
 interface SubscriptionPortalProps {
@@ -51,9 +50,6 @@ export default function SubscriptionPortal({
   };
 
   const handleActivateDemoPlan = () => {
-    localStorage.setItem(`license_status_${uid}`, 'Active');
-    localStorage.setItem(`license_plan_${uid}`, 'demo');
-    localStorage.setItem(`license_key_${uid}`, 'DEMO-FREE-REVIEWER-LICENSE');
     onActivated('DEMO-FREE-REVIEWER-LICENSE');
   };
 
@@ -119,14 +115,6 @@ export default function SubscriptionPortal({
       if (res.isValid && res.licenseData) {
         setActivationMessage('License Activated Successfully! Opening Workspace...');
         
-        // Save status to local storage
-        localStorage.setItem(`license_status_${uid}`, 'Active');
-        localStorage.setItem(`license_key_${uid}`, res.licenseData.key);
-        localStorage.setItem(`license_plan_${uid}`, res.licenseData.planId);
-        if (res.licenseData.expiryDate) {
-          localStorage.setItem(`license_expiry_${uid}`, res.licenseData.expiryDate);
-        }
-
         setTimeout(() => {
           onActivated(res.licenseData!.key);
         }, 1500);
@@ -140,16 +128,37 @@ export default function SubscriptionPortal({
     }
   };
 
-  // Mock screenshot select using standard input or drag file
-  const handleSimulateScreenshot = () => {
-    const mockScreenshots = [
-      'https://images.unsplash.com/photo-1554224155-8d04cb21cd6c?w=400&q=80',
-      'https://images.unsplash.com/photo-1526304640581-d334cdbbf45e?w=400&q=80',
-      'https://images.unsplash.com/photo-1454165804606-c3d57bc86b40?w=400&q=80'
-    ];
-    const picked = mockScreenshots[Math.floor(Math.random() * mockScreenshots.length)];
-    setScreenshotFile(picked);
-    alert('Simulated payment screenshot uploaded successfully!');
+  // Store a bounded JPEG with the request so approval never depends on a separate upload.
+  const handleReceiptSelect = () => {
+    const picker = document.createElement('input');
+    picker.type = 'file';
+    picker.accept = 'image/jpeg,image/png,image/webp';
+    picker.onchange = async () => {
+      const file = picker.files?.[0];
+      if (!file) return;
+      setScreenshotFile('');
+      setError('');
+      try {
+        if (!picker.accept.split(',').includes(file.type) || file.size > 8 * 1024 * 1024)
+          throw Error('Choose a PNG, JPEG or WebP receipt up to 8 MB.');
+        const image = await createImageBitmap(file);
+        try {
+          const canvas = document.createElement('canvas');
+          const scale = Math.min(1,1600/Math.max(image.width,image.height));
+          canvas.width = Math.max(1,Math.round(image.width*scale));
+          canvas.height = Math.max(1,Math.round(image.height*scale));
+          const context = canvas.getContext('2d');
+          if (!context) throw Error('Receipt preview unavailable.');
+          context.fillStyle = 'white';
+          context.fillRect(0,0,canvas.width,canvas.height);
+          context.drawImage(image,0,0,canvas.width,canvas.height);
+          const receipt = canvas.toDataURL('image/jpeg',0.85);
+          if (receipt.length > 700000) throw Error('Crop the receipt or select a smaller image.');
+          setScreenshotFile(receipt);
+        } finally { image.close(); }
+      } catch (err: any) { setError(err.message || 'Unable to read receipt.'); }
+    };
+    picker.click();
   };
 
   // UPI Url generation for QR code
@@ -401,7 +410,7 @@ export default function SubscriptionPortal({
                 <div className="flex gap-3">
                   <button
                     type="button"
-                    onClick={handleSimulateScreenshot}
+                    onClick={handleReceiptSelect}
                     className="flex-1 py-3 px-4 border border-dashed border-slate-350 hover:bg-slate-50 text-slate-650 rounded-2xl text-[10px] font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer"
                   >
                     <Upload className="w-4 h-4 text-slate-400" />

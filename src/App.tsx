@@ -64,7 +64,7 @@ import { getValidGoogleToken } from './lib/googleDrive';
 import SubscriptionPortal from './components/ui/SubscriptionPortal';
 import SuperAdminPortal from './components/ui/SuperAdminPortal';
 import { authService } from './services/licensing/authService';
-import { adminService } from './services/licensing/adminService';
+import { reviewer, normalize } from './services/licensing/policy';
 import { licenseService } from './services/licensing/licenseService';
 import { paymentService } from './services/licensing/paymentService';
 import { UserSubscriptionInfo } from './services/licensing/types';
@@ -1448,7 +1448,7 @@ export default function App() {
 
   const refreshId = useRef(0);
   const refreshCompany = async (force = false) => {
-    if (!allowed) return false;
+    if (!allowed || reviewer(user?.email || user?.username || "")) return false;
     const request = ++refreshId.current;
     const revision = syncRevision();
     const results = await readCompany(activeCompanyId, force);
@@ -2271,77 +2271,44 @@ export default function App() {
     }
   };
 
-  const checkLicenseStatus = async (userObj: User) => {
-    if (!userObj) return false;
-    const emailVal = userObj.email || userObj.username || userObj.id || userObj.name;
-    if (!emailVal) return false;
-    
-    const isGuestOrDemo = 
-      emailVal.toLowerCase().includes('guest') || 
-      emailVal.toLowerCase().includes('demo') || 
-      emailVal.toLowerCase().includes('reviewer') ||
-      emailVal.toLowerCase().includes('playstore') ||
-      emailVal.toLowerCase().includes('test');
-
-    if (isGuestOrDemo || authService.isSuperAdmin(userObj)) {
-      setSubscriptionInfo({
-        uid: userObj.id,
-        email: emailVal.toLowerCase(),
-        name: userObj.name,
-        role: isGuestOrDemo ? 'User' : 'SuperAdmin',
-        licenseStatus: 'Active',
-        planId: 'demo',
-        licenseKey: 'DEMO-FREE-REVIEWER-LICENSE',
-        registrationDate: new Date().toISOString()
-      });
-      return true;
-    }
-
+  const licenseSequence = useRef(0);
+  const checkLicenseStatus = async (account: User) => {
+    const request = ++licenseSequence.current;
+    const email = account.email || account.username;
+    if (!email || reviewer(email)) return;
     try {
-      const info = await adminService.registerUserOnLogin(
-        userObj.id,
-        emailVal,
-        userObj.name,
-        userObj.photoURL || undefined
-      );
-
-      const localStatus = localStorage.getItem(`license_status_${userObj.id}`);
-      if (localStatus === 'Active') {
-        info.licenseStatus = 'Active';
-      }
-
-      setSubscriptionInfo(info);
-      return info.licenseStatus === 'Active';
-    } catch (e) {
-      console.error("Failed to check license status:", e);
-      const localStatus = (localStorage.getItem(`license_status_${userObj.id}`) as any) || 'Unlicensed';
-      const planId = (localStorage.getItem(`license_plan_${userObj.id}`) as any) || undefined;
-      const licenseKey = (localStorage.getItem(`license_key_${userObj.id}`) as any) || undefined;
-      const expiryDate = (localStorage.getItem(`license_expiry_${userObj.id}`) as any) || undefined;
-
-      const fallbackInfo: UserSubscriptionInfo = {
-        uid: userObj.id,
-        email: emailVal.toLowerCase(),
-        name: userObj.name,
-        role: 'User',
-        licenseStatus: localStatus,
-        planId,
-        licenseKey,
-        expiryDate,
-        registrationDate: new Date().toISOString()
-      };
-      setSubscriptionInfo(fallbackInfo);
-      return localStatus === 'Active';
+      const info = await licenseService.check(account.id,email,account.name,account.photoURL);
+      if (request === licenseSequence.current) setSubscriptionInfo(info);
+    } catch (error) {
+      if (request === licenseSequence.current) setSubscriptionInfo(null);
+      console.error('Subscription check failed',error);
     }
   };
 
   useEffect(() => {
-    if (user) {
-      checkLicenseStatus(user);
-    } else {
-      setSubscriptionInfo(null);
-    }
-  }, [user]);
+    setSubscriptionInfo(null);
+    if (!user) return;
+    const refresh = () => { void checkLicenseStatus(user); };
+    refresh();
+    const timer = window.setInterval(refresh, 5 * 60_000);
+    window.addEventListener('online',refresh);
+    window.addEventListener('focus',refresh);
+    return () => {
+      licenseSequence.current++;
+      window.clearInterval(timer);
+      window.removeEventListener('online',refresh);
+      window.removeEventListener('focus',refresh);
+    };
+  }, [user?.id,user?.email,user?.username]);
+
+  useEffect(() => {
+    if (!subscriptionInfo?.validUntil) return;
+    const end = subscriptionInfo.validUntil;
+    const timer = window.setTimeout(() => {
+      setSubscriptionInfo(current => current?.validUntil === end ? null : current);
+    }, Math.max(0,end-Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [subscriptionInfo?.validUntil]);
 
   const handleLogout = async () => {
     const loggedInUser = user;
@@ -2424,13 +2391,7 @@ export default function App() {
   };
 
   const performLocalOfflineAuth = async (profile: { email: string; name: string; photoURL?: string; company?: Company }) => {
-    const isGuestUser = 
-      profile.email.toLowerCase().includes('guest') || 
-      profile.email.toLowerCase().includes('reviewer') || 
-      profile.email.toLowerCase().includes('demo') || 
-      profile.email.toLowerCase().includes('playstore') || 
-      profile.email.toLowerCase().includes('test');
-
+    const isGuestUser = reviewer(profile.email);
     const loginEmail = profile.email.toLowerCase();
     const owns = (company?: Company) => company?.ownerEmail?.toLowerCase() === loginEmail;
     let company = isGuestUser ? DEMO_COMPANIES[0] : (owns(profile.company) ? profile.company : companies.find(owns));
@@ -2586,7 +2547,7 @@ export default function App() {
 
     isFirstAuthCheck.current = false;
     setUser(newAdminUser);
-    await checkLicenseStatus(newAdminUser);
+
     return;
   };
 
@@ -2611,6 +2572,7 @@ export default function App() {
     }
 
     const email = profile.email.toLowerCase();
+    if (reviewer(email)) return performLocalOfflineAuth(profile);
 
     const verifyAndWriteSession = async (userObj: User) => {
       if (!isSupabaseInitialized()) return true;
@@ -2676,7 +2638,7 @@ export default function App() {
           }
           isFirstAuthCheck.current = false;
 
-          const isGuestUser = email.includes('guest') || email.includes('reviewer') || email.includes('demo');
+          const isGuestUser = reviewer(email);
           if (isGuestUser) {
             setCompanyData(prev => {
               const cur = prev[company.id] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [] };
@@ -2844,8 +2806,8 @@ export default function App() {
 
         isFirstAuthCheck.current = false;
         setUser(newAdminUser);
-        
-        await checkLicenseStatus(newAdminUser);
+
+
         return;
       } catch (err: any) {
         console.warn("Supabase query error during login, falling back to local offline authentication:", err);
@@ -3454,15 +3416,13 @@ export default function App() {
   }
 
   // Licensing & Subscription Checks
-  const isSuperAdminUser = user ? authService.isSuperAdmin(user) : false;
-  const isGuestOrDemoUser = user ? (
-    (user.email || user.username || '').toLowerCase().includes('guest') ||
-    (user.email || user.username || '').toLowerCase().includes('demo') ||
-    (user.email || user.username || '').toLowerCase().includes('reviewer') ||
-    (user.email || user.username || '').toLowerCase().includes('playstore') ||
-    (user.email || user.username || '').toLowerCase().includes('test')
-  ) : false;
-  const isUserLicensed = isGuestOrDemoUser || subscriptionInfo?.licenseStatus === 'Active' || (user ? localStorage.getItem(`license_status_${user.id}`) === 'Active' : false);
+  const accountEmail = normalize(user?.email || user?.username || '');
+  const isSuperAdminUser = !!user && authService.isSuperAdmin(user) &&
+    !!auth?.currentUser?.emailVerified && normalize(auth.currentUser.email || '') === accountEmail;
+  const isGuestOrDemoUser = reviewer(accountEmail) && DEMO_COMPANIES.some(c => c.id === activeCompanyId);
+  const isUserLicensed = isGuestOrDemoUser || (subscriptionInfo?.uid === user?.id &&
+    subscriptionInfo?.licenseStatus === 'Active' && normalize(subscriptionInfo.email) === accountEmail &&
+    Date.now() < (subscriptionInfo.validUntil || 0));
 
   // 3. Subscription selection and dynamic UPI payment page (for unlicensed normal users)
   if (!isPopout && user && !isSuperAdminUser && !isUserLicensed) {
@@ -3472,7 +3432,9 @@ export default function App() {
         uid={user.id}
         name={user.name}
         onActivated={(key) => {
-          checkLicenseStatus(user);
+          if (key === 'DEMO-FREE-REVIEWER-LICENSE') {
+            void performLocalOfflineAuth({email:'guest.reviewer@officeboy.nexus',name:'Google Play Reviewer'});
+          } else void checkLicenseStatus(user);
         }}
         onLogout={handleLogout}
       />
@@ -4099,13 +4061,7 @@ export default function App() {
 
   // If running natively on Android via Capacitor or if explicitly navigated to #runner
   if (Capacitor.isNativePlatform() || window.location.hash === '#runner') {
-    const isGuestOrReviewer = isGuestOrDemoUser || (user?.email && (
-      user.email.toLowerCase().includes('guest') ||
-      user.email.toLowerCase().includes('reviewer') ||
-      user.email.toLowerCase().includes('demo') ||
-      user.email.toLowerCase().includes('playstore') ||
-      user.email.toLowerCase().includes('test')
-    )) || activeCompanyId === 'comp-demo-guest' || activeCompanyId === 'comp-demo-apex';
+    const isGuestOrReviewer = isGuestOrDemoUser || DEMO_COMPANIES.some(c => c.id === activeCompanyId);
 
     const runnerCompanies = isGuestOrReviewer ? DEMO_COMPANIES : (companies.length > 0 ? companies : DEMO_COMPANIES);
     const runnerActiveCompanyId = isGuestOrReviewer 

@@ -1,5 +1,6 @@
 import { db } from '../../lib/firebase';
-import { collection, doc, setDoc, getDoc, addDoc, getDocs, query, where } from 'firebase/firestore';
+import { doc, runTransaction } from 'firebase/firestore';
+import { validPayment, normalize } from './policy';
 import { PaymentRequest, SubscriptionPlanId } from './types';
 import { LICENSING_CONFIG } from './config';
 import { emailService } from './emailService';
@@ -24,7 +25,7 @@ export const paymentService = {
   },
 
   /**
-   * Saves a payment request submission to Firestore and falls back to localStorage
+   * Saves a payment request submission to Firestore
    */
   async submitPaymentRequest(
     userUid: string,
@@ -35,6 +36,7 @@ export const paymentService = {
     utrNumber: string,
     screenshotUrl?: string
   ): Promise<string> {
+    utrNumber = utrNumber.trim().toUpperCase();
     const requestId = `pay-${utrNumber || Date.now()}`;
     const payload: PaymentRequest = {
       id: requestId,
@@ -44,25 +46,31 @@ export const paymentService = {
       planId,
       amount,
       utrNumber,
-      screenshotUrl,
+      ...(screenshotUrl ? {screenshotUrl} : {}),
       status: 'Awaiting Approval',
       submittedTime: new Date().toISOString()
     };
 
-    // 1. Save to Firestore if database is initialized
-    if (db) {
-      try {
-        const docRef = doc(db, 'payment_requests', requestId);
-        await setDoc(docRef, payload);
-        console.log("Payment request saved to Firestore:", requestId);
-      } catch (e) {
-        console.error("Failed to save payment request to Firestore, using local fallback:", e);
-        this.saveToLocalRequests(payload);
-      }
-    } else {
-      console.warn("Firestore not available. Saving payment request locally.");
-      this.saveToLocalRequests(payload);
-    }
+    validPayment(payload);
+    if (screenshotUrl && (!screenshotUrl.startsWith('data:image/jpeg;base64,') || screenshotUrl.length > 700000))
+      throw Error('Invalid receipt attachment.');
+    const store = db;
+    if (!store) throw Error('Connect to the licensing database before submitting.');
+    await runTransaction(store,async tx => {
+      const payment = doc(store,'payment_requests',requestId);
+      const user = doc(store,'users',userUid);
+      if ((await tx.get(payment)).exists()) throw Error('Transaction reference already submitted.');
+      const account = (await tx.get(user)).data();
+      if (!account || account.uid !== userUid || normalize(account.email) !== normalize(email))
+        throw Error('Sign in to your registered account and retry.');
+      if (account.licenseStatus === 'Awaiting Approval' || account.pendingPaymentId)
+        throw Error('A payment is already awaiting review.');
+      if (account.licenseStatus === 'Active' && account.planId === 'lifetime')
+        throw Error('Lifetime plan already active.');
+      tx.set(payment,payload);
+      tx.update(user,{pendingPaymentId:requestId,
+        ...(account.licenseStatus !== 'Active' ? {licenseStatus:'Awaiting Approval'} : {})});
+    });
 
     // 2. Immediately send confirmation email
     const planName = planId === 'lifetime' ? 'Lifetime Plan' : 'Yearly Plan';
@@ -79,42 +87,5 @@ export const paymentService = {
     }
 
     return requestId;
-  },
-
-  /**
-   * Helper to write payment requests to local storage when firestore is unavailable
-   */
-  saveToLocalRequests(req: PaymentRequest) {
-    try {
-      const saved = localStorage.getItem('obss-local-payment-requests');
-      const list = saved ? JSON.parse(saved) : [];
-      const updated = [req, ...list.filter((item: any) => item.id !== req.id)];
-      localStorage.setItem('obss-local-payment-requests', JSON.stringify(updated));
-    } catch (e) {
-      console.error("Failed to write payment requests to localStorage:", e);
-    }
-  },
-
-  /**
-   * Helper to fetch local storage payment requests
-   */
-  getLocalRequests(): PaymentRequest[] {
-    try {
-      const saved = localStorage.getItem('obss-local-payment-requests');
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  },
-
-  /**
-   * Helper to write raw list of payment requests to local storage
-   */
-  saveToLocalRequestsRaw(requests: PaymentRequest[]) {
-    try {
-      localStorage.setItem('obss-local-payment-requests', JSON.stringify(requests));
-    } catch (e) {
-      console.error("Failed to write raw payment requests list to localStorage:", e);
-    }
   }
 };
