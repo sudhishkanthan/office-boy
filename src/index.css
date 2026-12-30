@@ -1,0 +1,374 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Google Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Google Sans", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  
+  --radius-xl: 14px;
+  --radius-2xl: 20px;
+  
+  --color-indigo-50: #ebebf0;
+  --color-indigo-600: #007AFF;
+  --color-indigo-700: #0056b3;
+  --color-slate-900: #1C1C1E;
+}
+
+@layer base {
+  html, body {
+    min-height: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
+  }
+
+  body {
+    @apply font-sans antialiased bg-[#ebebf0] text-slate-900;
+  }
+
+  body:has(.floating-desk),
+  body:has(.react-splash-screen),
+  #root:has(.react-splash-screen) {
+    background: transparent !important;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+/* Custom Scrollbar for a clean look */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  @apply bg-transparent;
+}
+::-webkit-scrollbar-thumb {
+  @apply bg-slate-200 rounded-full hover:bg-slate-300;
+}
+
+/* Animations */
+.page-transition-enter {
+  opacity: 0;
+  transform: translateY(8px);
+}
+.page-transition-enter-active {
+  opacity: 1;
+  transform: translateY(0);
+  transition: opacity 300ms, transform 300ms;
+}
+
+/* Hide scrollbar for elements with .no-scrollbar */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;  /* IE and Edge */
+  scrollbar-width: none;  /* Firefox */
+}
+
+/* Drawer animations */
+@keyframes slideInFromLeft {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes slideInFromRight {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-slide-in-left {
+  animation: slideInFromLeft 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-slide-in-right {
+  animation: slideInFromRight 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.2s ease-out forwards;
+}
+
+@keyframes float-blob-1 {
+  0% { transform: translate(0, 0) scale(1); }
+  100% { transform: translate(60px, 40px) scale(1.1); }
+}
+@keyframes float-blob-2 {
+  0% { transform: translate(0, 0) scale(1); }
+  100% { transform: translate(-80px, -50px) scale(1.05); }
+}
+@keyframes float-blob-3 {
+  0% { transform: translate(-50%, -50%) rotate(0deg); }
+  100% { transform: translate(-50%, -50%) rotate(360deg); }
+}
+
+.animate-float-slow {
+  animation: float-blob-1 12s infinite alternate ease-in-out;
+}
+.animate-float-slower {
+  animation: float-blob-2 15s infinite alternate ease-in-out;
+}
+.animate-spin-subtle {
+  animation: float-blob-3 20s infinite linear;
+}
+
+/* ----------------------------------------------------
+   Premium Dark Theme CSS Overrides (Neutral Zinc/Charcoal)
+   ---------------------------------------------------- */
+.dark body {
+  background-color: #09090b !important;
+  color: #f4f4f5 !important;
+}
+
+.dark .bg-white,
+.dark .bg-white\/60,
+.dark .bg-white\/80 {
+  background-color: #121214 !important;
+  border-color: #27272a !important;
+}
+
+.dark .text-slate-900,
+.dark .text-slate-800,
+.dark .text-slate-850,
+.dark .text-slate-700,
+.dark .text-slate-750 {
+  color: #ffffff !important;
+}
+
+.dark .text-slate-500,
+.dark .text-slate-400,
+.dark .text-slate-450 {
+  color: #a1a1aa !important;
+}
+
+.dark .bg-slate-50,
+.dark .bg-slate-50\/50,
+.dark .bg-slate-100,
+.dark .bg-slate-100\/50 {
+  background-color: #18181b !important;
+}
+
+.dark .border-slate-100,
+.dark .border-slate-200,
+.dark .border-slate-200\/60,
+.dark .border-slate-250,
+.dark .border-slate-50 {
+  border-color: #27272a !important;
+}
+
+/* Input elements in dark mode */
+.dark input, 
+.dark textarea, 
+.dark select {
+  background-color: #09090b !important;
+  color: #ffffff !important;
+  border-color: #27272a !important;
+}
+
+.dark input:focus, 
+.dark textarea:focus, 
+.dark select:focus {
+  background-color: #121214 !important;
+  border-color: #52525b !important;
+}
+
+/* Shadow modifications */
+.dark .shadow-sm,
+.dark .shadow-md {
+  box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.6), 0 2px 4px -1px rgba(0, 0, 0, 0.4) !important;
+}
+
+/* Sidebar and base layout */
+.dark aside,
+.dark .bg-slate-900 {
+  background-color: #09090b !important;
+  border-right: 1px solid #27272a !important;
+}
+
+/* Table updates */
+.dark .divide-slate-200 > :not([hidden]) ~ :not([hidden]),
+.dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]),
+.dark .border-b-2 {
+  border-color: #27272a !important;
+}
+
+.dark tr.hover\:bg-slate-50\/80:hover,
+.dark tr.hover\:bg-slate-550\/50:hover,
+.dark .hover\:bg-slate-50:hover {
+  background-color: #18181b !important;
+}
+
+.dark thead tr,
+.dark th {
+  background-color: #121214 !important;
+  color: #a1a1aa !important;
+}
+
+/* Modals, custom selects, and overlays */
+.dark .fixed.inset-0.bg-slate-900\/60 {
+  background-color: rgba(0, 0, 0, 0.85) !important;
+}
+
+.dark .bg-indigo-50 {
+  background-color: #1a1a1e !important;
+  color: #ffffff !important;
+  border-color: #27272a !important;
+}
+
+/* Custom styles for select option items */
+.dark option {
+  background-color: #121214 !important;
+  color: #ffffff !important;
+}
+
+/* High-contrast Primary Button Override in Dark Mode (interactive buttons only) */
+.dark button.bg-\[\#215893\], 
+.dark a.bg-\[\#215893\],
+.dark button .bg-\[\#215893\], 
+.dark a .bg-\[\#215893\],
+.dark label.bg-\[\#215893\] {
+  background-color: #ffffff !important;
+  color: #09090b !important;
+}
+.dark button.bg-\[\#215893\]:hover, 
+.dark a.bg-\[\#215893\]:hover {
+  background-color: #e4e4e7 !important;
+}
+
+/* Background Layout Overrides for Hardcoded Base Colors in Dark Mode */
+.dark .bg-\[\#ebebf0\] {
+  background-color: #09090b !important;
+}
+
+/* Layout container overrides (header and aside should be dark, not white) */
+.dark header.bg-\[\#215893\],
+.dark aside.bg-\[\#215893\],
+.dark nav.bg-\[\#215893\],
+.dark div.bg-\[\#215893\]:not(button):not(a):not(label) {
+  background-color: #09090b !important;
+  border-color: #27272a !important;
+}
+
+/* Header line controls & dropdown selectors in dark mode */
+.dark .border-\[\#ffd133\] {
+  border-color: #27272a !important;
+}
+.dark .text-\[\#ffd133\] {
+  color: #ffffff !important;
+}
+.dark .border-\[\#215893\] {
+  border-color: #27272a !important;
+}
+.dark div.bg-white\/10 {
+  background-color: rgba(255, 255, 255, 0.05) !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+.dark button.text-white\/80 {
+  color: rgba(255, 255, 255, 0.7) !important;
+}
+.dark button.text-white\/80:hover {
+  color: #ffffff !important;
+}
+
+/* Dark mode text blue corrections */
+.dark .text-\[\#215893\] {
+  color: #ffffff !important;
+}
+.dark .border-blue-200 {
+  border-color: #27272a !important;
+}
+.dark .text-blue-600 {
+  color: #a1a1aa !important;
+}
+.dark .bg-emerald-50, .dark .bg-emerald-100 {
+  background-color: #14281b !important;
+  color: #34d399 !important;
+  border-color: #064e3b !important;
+}
+.dark .text-emerald-800, .dark .text-emerald-700 {
+  color: #34d399 !important;
+}
+.dark .bg-amber-50, .dark .bg-amber-100 {
+  background-color: #2d200e !important;
+  color: #fbbf24 !important;
+  border-color: #78350f !important;
+}
+.dark .text-amber-800, .dark .text-amber-700 {
+  color: #fbbf24 !important;
+}
+.dark .bg-rose-50, .dark .bg-rose-100 {
+  background-color: #2d1219 !important;
+  color: #f87171 !important;
+  border-color: #991b1b !important;
+}
+.dark .text-rose-800, .dark .text-rose-700 {
+  color: #f87171 !important;
+}
+.dark .bg-indigo-50 {
+  background-color: #1a1a24 !important;
+  color: #818cf8 !important;
+  border-color: #312e81 !important;
+}
+.dark .text-indigo-700 {
+  color: #818cf8 !important;
+}
+.dark .bg-blue-50, .dark .bg-blue-100 {
+  background-color: #101f30 !important;
+  color: #60a5fa !important;
+  border-color: #1e3a8a !important;
+}
+.dark .bg-purple-50, .dark .bg-purple-100 {
+  background-color: #211530 !important;
+  color: #c084fc !important;
+  border-color: #581c87 !important;
+}
+.dark .text-purple-700 {
+  color: #c084fc !important;
+}
+
+/* Sidebar adjustments in dark mode */
+.dark aside button.text-white {
+  background-color: #18181b !important;
+}
+.dark aside button div.bg-\[\#ffd133\] {
+  background-color: #ffffff !important;
+}
+.dark aside button svg.text-\[\#ffd133\] {
+  color: #ffffff !important;
+}
+.dark aside {
+  border-right: 1px solid #27272a !important;
+}
+
+/* Chatbot input light mode preservation overrides */
+.dark input.mayoori-input {
+  background-color: #f1f5f9 !important;
+  color: #0f172a !important;
+  border-color: #cbd5e1 !important;
+}
+.dark input.mayoori-input:focus {
+  background-color: #ffffff !important;
+  border-color: #215893 !important;
+}
+
+

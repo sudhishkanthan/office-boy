@@ -1,0 +1,13 @@
+node_modules/
+build/
+dist/
+dist-electron/
+office-boy-data.json
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+*.keystore
+release/
+credentials.json
