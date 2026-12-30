@@ -9,6 +9,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist",
+    "test": "node --test tests/*.test.mjs",
+    "validate:release": "node --check main.cjs && node --check preload.cjs && node --check backup.cjs && node --check updateService.cjs && npm test && npm run lint && npm run build && node scripts/validate-release.mjs",
     "lint": "tsc --noEmit",
     "preelectron:dev": "node -e \"try { require('child_process').execSync('taskkill /F /IM electron.exe /T', { stdio: 'ignore' }); } catch (e) {}\"",
     "electron:dev": "concurrently \"npm run dev\" \"cross-env NODE_ENV=development electron .\"",
