@@ -1,3 +1,4 @@
+import { readDeadlines,deadlinePrefix } from './lib/workspaceBackup';
 import { startAttendance,closeAttendance } from './lib/business';
 import { validateWorkflowTransition, statusProgress } from './lib/workflow';
 import { createCompanyReader, collections, mayOpen, scoped, replaceScoped } from './lib/companySync';
@@ -89,6 +90,7 @@ declare global {
       close: () => void;
       selectFile: () => Promise<string | null>;
       openFile: (payload: { filePath: string; googleDriveFileId?: string; googleAccessToken?: string } | string) => Promise<{ success: boolean; error?: string }>;
+      backupCheckpoint: (reason: 'reset' | 'delete') => Promise<boolean>;
       loadAppData: () => Promise<{ success: boolean; data?: any; error?: string }>;
       saveAppData: (data: any) => Promise<{ success: boolean; error?: string }>;
       loadCredentials: () => Promise<{ success: boolean; data?: any; error?: string }>;
@@ -1092,6 +1094,13 @@ export default function App() {
     }
   }, [selectedCalDay]);
 
+  const [deadlineVersion, setDeadlineVersion] = useState(0);
+  useEffect(() => {
+    const changed = () => setDeadlineVersion(value=>value+1);
+    window.addEventListener('office-boy-deadlines',changed);
+    return () => window.removeEventListener('office-boy-deadlines',changed);
+  }, []);
+
   // Load data from disk & localStorage on mount
   useEffect(() => {
     const loadData = async () => {
@@ -1126,12 +1135,19 @@ export default function App() {
 
         try {
           const res = await window.electronAPI.loadAppData();
-          if (res && res.success && res.data) {
+          if (!res?.success) throw Error(res?.error || 'Desktop storage unavailable');
+          if (res.data) {
             loadedData = res.data;
+            if (!window.location.hash.startsWith('#floating-')) {
+              for (const [id,events] of Object.entries(res.data.deadlines || {}))
+                localStorage.setItem(deadlinePrefix+id,JSON.stringify(events));
+            }
             console.log("Successfully loaded database from Electron storage");
           }
         } catch (err) {
           console.error("Error loading app data from Electron:", err);
+          alert('Desktop data could not be read. Automatic saves are paused to protect your records.');
+          return;
         }
       }
 
@@ -1141,10 +1157,18 @@ export default function App() {
           const localRaw = localStorage.getItem('office-boy-data');
           if (localRaw) {
             loadedData = JSON.parse(localRaw);
+            if (!Array.isArray(loadedData?.companies) || !loadedData.companyData)
+              throw Error('Invalid cached workspace');
+            if (window.electronAPI && !window.location.hash.startsWith('#floating-')) {
+              const result = await window.electronAPI.saveAppData({...loadedData,deadlines:readDeadlines(loadedData.companies)});
+              if (!result.success) throw Error(result.error);
+            }
             console.log("Successfully loaded database from LocalStorage fallback");
           }
         } catch (err) {
           console.error("Error loading app data from LocalStorage:", err);
+          alert('Local data could not be read. Automatic saves are paused to protect your records.');
+          return;
         }
       }
 
@@ -1490,36 +1514,6 @@ export default function App() {
     };
   }, [activeCompanyId, user, allowed]);
 
-  // Automated Hourly Local Disk Backup (Every 60 minutes)
-  useEffect(() => {
-    const backupToLocalDisk = async () => {
-      try {
-        const payload = {
-          companies: allCompanies,
-          activeCompanyId,
-          companyData,
-          staffList: allStaffList,
-          attendance: allAttendance,
-          reports: allReports,
-          timesheets: allTimesheets,
-          payroll: allPayroll,
-          usedKeys: []
-        };
-        localStorage.setItem('office-boy-data', JSON.stringify(payload));
-        if (window.electronAPI?.saveAppData) {
-          await window.electronAPI.saveAppData(payload);
-          console.log("[Hourly Backup] Automated 1-hour local disk backup saved.");
-        }
-      } catch (e) {
-        console.error("Hourly backup error:", e);
-      }
-    };
-
-    // Run backup every 60 minutes (3,600,000 ms)
-    const hourlyBackupTimer = setInterval(backupToLocalDisk, 60 * 60 * 1000);
-    return () => clearInterval(hourlyBackupTimer);
-  }, [companies, activeCompanyId, companyData, staffList, attendance, reports, timesheets, payroll]);
-
   // Sync Companies list from Cloudflare D1
   useEffect(() => {
     const targetEmail = user?.email || pendingGoogleUser?.email;
@@ -1616,9 +1610,13 @@ export default function App() {
 
   // Save to disk & localStorage reactive useEffect (only trigger after database loaded)
   useEffect(() => {
-    if (!dataLoaded) return;
+    if (!dataLoaded || window.location.hash.startsWith('#floating-')) return;
+    let deadlines;
+    try { deadlines = readDeadlines(allCompanies); }
+    catch (error) { console.error('Unreadable deadlines, keeping the previous save',error); return; }
 
     const dataToSave = {
+      deadlines,
       companies: allCompanies,
       activeCompanyId,
       companyData,
@@ -1639,11 +1637,13 @@ export default function App() {
 
     // Save to Electron if available
     if (window.electronAPI) {
-      window.electronAPI.saveAppData(dataToSave).catch(err => {
+      window.electronAPI.saveAppData(dataToSave).then(result => {
+        if (!result.success) throw Error(result.error);
+      }).catch(err => {
         console.error("Failed to save app data to Electron:", err);
       });
     }
-  }, [companies, activeCompanyId, companyData, staffList, attendance, reports, timesheets, payroll, usedKeys, dataLoaded]);
+  }, [allCompanies, activeCompanyId, companyData, allStaffList, allAttendance, allReports, allTimesheets, allPayroll, usedKeys, dataLoaded, deadlineVersion]);
 
   // Floating work desk: show when logged in, sync task/attendance state to tray & floating windows
   useEffect(() => {
@@ -2195,44 +2195,7 @@ export default function App() {
       setTimesheetsState(prev => [...prev, ...dummy.timesheets.map(row => ({ ...row, companyId: targetCompanyId }))]);
       setPayrollState(prev => [...prev, ...dummy.payroll.map(row => ({ ...row, companyId: targetCompanyId }))]);
 
-      // Persist immediately to local storage backup
-      try {
-        const localRaw = localStorage.getItem('office-boy-data');
-        const localParsed = localRaw ? JSON.parse(localRaw) : {};
-        const curData = companyData[targetCompanyId] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [] };
-        const updatedCompanyData = {
-          ...companyData,
-          [targetCompanyId]: {
-            clients: [...curData.clients, ...dummy.clients],
-            tasks: [...curData.tasks, ...dummy.tasks],
-            invoices: [...curData.invoices, ...dummy.invoices],
-            transactions: [...curData.transactions, ...dummy.transactions],
-            documents: [...(curData.documents || []), ...dummy.documents]
-          }
-        };
-        const updatedStaffList = [...allStaffList, ...dummy.staffList.map(row => ({ ...row, companyId: targetCompanyId }))];
-        const updatedAttendance = [...allAttendance, ...dummy.attendance.map(row => ({ ...row, companyId: targetCompanyId }))];
-        const updatedReports = [...allReports, ...dummy.reports.map(row => ({ ...row, companyId: targetCompanyId }))];
-        const updatedTimesheets = [...allTimesheets, ...dummy.timesheets.map(row => ({ ...row, companyId: targetCompanyId }))];
-        const updatedPayroll = [...allPayroll, ...dummy.payroll.map(row => ({ ...row, companyId: targetCompanyId }))];
-
-        const payload = {
-          ...localParsed,
-          companyData: updatedCompanyData,
-          staffList: updatedStaffList,
-          attendance: updatedAttendance,
-          reports: updatedReports,
-          timesheets: updatedTimesheets,
-          payroll: updatedPayroll
-        };
-
-        localStorage.setItem('office-boy-data', JSON.stringify(payload));
-        if (window.electronAPI?.saveAppData) {
-          await window.electronAPI.saveAppData(payload);
-        }
-      } catch (e) {
-        console.error("Local storage save error during dummy import:", e);
-      }
+      // The shared save effect persists the complete state after this batch.
 
       // Save to Cloudflare D1 if online/initialized
       if (isSupabaseInitialized()) {
@@ -2998,7 +2961,8 @@ export default function App() {
     setShowProfileSettingsModal(false);
   };
 
-  const handleResetEverything = () => {
+  const handleResetEverything = async () => {
+    if (window.electronAPI && !await window.electronAPI.backupCheckpoint('reset')) return;
     setCompanyData({});
     setAttendance([]);
     setReports([]);
@@ -3035,6 +2999,7 @@ export default function App() {
       "WARNING: This will permanently delete your account, company, and all associated workspace data (tasks, clients, invoices, staff) from the database. This action CANNOT be undone.\n\nAre you sure you want to proceed?"
     );
     if (!confirmDelete) return;
+    if (window.electronAPI && !await window.electronAPI.backupCheckpoint('delete')) return;
 
     setIsSyncing(true);
     try {

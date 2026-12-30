@@ -1,3 +1,4 @@
+import { exportWorkspace } from '../lib/workspaceBackup';
 import { resolvePending } from '../lib/cloudflareD1';
 import React, { useState, useEffect } from 'react';
 import { 
@@ -428,22 +429,20 @@ export default function SettingsPage({
     setTimeout(() => setFirmSuccess(false), 2000);
   };
 
-  const handleExportBackup = () => {
+  const handleExportBackup = async () => {
     try {
-      const backupData = {
-        exportedAt: new Date().toISOString(),
-        user: currentUser,
-        companies,
-        staffList,
-        localStorageDump: { ...localStorage }
-      };
-      const blob = new Blob([JSON.stringify(backupData, null, 2)], { type: 'application/json' });
+      if (!currentUser) return;
+      const result = await window.electronAPI?.loadAppData();
+      if (result && !result.success) throw Error(result.error);
+      const source = result?.data || JSON.parse(localStorage.getItem('office-boy-data') || 'null');
+      const content = await exportWorkspace(source,currentUser,companies);
+      const blob = new Blob([content], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
       link.download = `rmk-srs-backup-${new Date().toISOString().split('T')[0]}.json`;
       link.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
     } catch (err) {
       console.error(err);
       alert("Failed to export database backup.");

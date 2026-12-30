@@ -330,6 +330,7 @@ export default function ComplianceCalendar({
     const updated = [...customEvents, newEv];
     setCalendarVersion(v=>v+1);
     localStorage.setItem(`rmk_custom_compliance_${activeCompanyId || 'default'}`, JSON.stringify(updated));
+    window.dispatchEvent(new Event('office-boy-deadlines'));
 
     setNewTitle('');
     setNewDueDate('');

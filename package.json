@@ -71,6 +71,7 @@
     "files": [
       "dist/**/*",
       "main.cjs",
+      "backup.cjs",
       "preload.cjs",
       "package.json"
     ],
