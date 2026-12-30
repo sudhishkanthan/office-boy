@@ -72,6 +72,7 @@
       "dist/**/*",
       "main.cjs",
       "backup.cjs",
+      "updateService.cjs",
       "preload.cjs",
       "package.json"
     ],

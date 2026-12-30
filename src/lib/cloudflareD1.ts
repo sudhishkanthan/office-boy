@@ -458,16 +458,17 @@ function rememberCloudId(op: SyncOperation) {
 
 // Track only previously observed cloud IDs. A missing ID is not evidence
 // of deletion for legacy records that have never been uploaded.
-export function prepareSnapshot(company: string, collection: string, remote: any[]) {
+export function prepareSnapshot(company: string, collection: string, remote: any[], queue = getQueue()) {
   const key = snapshotKey(company, collection);
-  const seen = new Set<string>(JSON.parse(localStorage.getItem(key) ?? '[]'));
+  const previous = localStorage.getItem(key) ?? '[]';
+  const seen = new Set<string>(JSON.parse(previous));
   const rows = new Map<string, any>();
   for (const record of remote) {
     if (!record?.id) throw new Error('Incomplete collection response');
     rows.set(record.id, record);
   }
   const known = new Set(rows.keys());
-  const pending = getQueue().filter(op => op.collection === collection &&
+  const pending = queue.filter(op => op.collection === collection &&
     (op.companyId === company || (!op.companyId && (seen.has(op.docId) || rows.has(op.docId)))));
   const deleted = new Set<string>();
   for (const op of pending) {
@@ -479,7 +480,8 @@ export function prepareSnapshot(company: string, collection: string, remote: any
       rows.set(op.docId, op.data);
     }
   }
-  localStorage.setItem(key, JSON.stringify([...known]));
+  const encoded = JSON.stringify([...known]);
+  if (encoded !== previous) localStorage.setItem(key, encoded);
   return <T extends { id: string }>(local: T[] = []): T[] => [
     ...rows.values(),
     ...local.filter(item => !rows.has(item.id) && !seen.has(item.id) && !deleted.has(item.id))
