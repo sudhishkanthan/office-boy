@@ -1,3 +1,4 @@
+import { officeDay,ledgerTotal,currentAttendance } from '../lib/business';
 import React, { useState, useEffect, useMemo } from 'react';
 import { 
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
@@ -79,17 +80,10 @@ export default function Dashboard({
 
   const showBilling = !currentUser || currentUser.role === 'Admin' || currentUser.permissions?.billing;
 
-  const netCash = transactions.filter(t => t.type === 'Credit').reduce((a, b) => a + b.amount, 0) - 
-                transactions.filter(t => t.type === 'Debit').reduce((a, b) => a + b.amount, 0);
-
-  // Today's Date String
-  const todayDateStr = new Date().toISOString().split('T')[0];
-
-  // User Today's Attendance
-  const userTodayAttendance = attendance.find(
-    a => a.staffId === currentUser?.id && a.date === todayDateStr
-  );
-  const isPunchedIn = !!userTodayAttendance && userTodayAttendance.status === 'Present' && !userTodayAttendance.checkOutTime;
+  const netCash = ledgerTotal(transactions);
+  const todayDateStr = officeDay();
+  const userTodayAttendance = currentAttendance(attendance,currentUser?.id || '');
+  const isPunchedIn = !!userTodayAttendance?.checkInTime && userTodayAttendance.status !== 'Absent' && !userTodayAttendance.checkOutTime;
   const isPunchedOut = !!userTodayAttendance && !!userTodayAttendance.checkOutTime;
 
   // Shift Timer Ticking
@@ -107,8 +101,8 @@ export default function Dashboard({
     try {
       const saved = localStorage.getItem('obss-announcements');
       return saved ? JSON.parse(saved) : [
-        { id: 'ann-1', text: 'All statutory audit (MCA/Tax audit) templates for FY 2025-26 have been successfully generated and published under workflows. Make sure to apply UDIN for all finalized audit mandates.', author: 'System Admin', date: new Date().toISOString().split('T')[0] },
-        { id: 'ann-2', text: 'Weekly client reconciliation review scheduled for Friday at 4 PM in the huddle room.', author: 'Team Lead', date: new Date().toISOString().split('T')[0] }
+        { id: 'ann-1', text: 'All statutory audit (MCA/Tax audit) templates for FY 2025-26 have been successfully generated and published under workflows. Make sure to apply UDIN for all finalized audit mandates.', author: 'System Admin', date: officeDay() },
+        { id: 'ann-2', text: 'Weekly client reconciliation review scheduled for Friday at 4 PM in the huddle room.', author: 'Team Lead', date: officeDay() }
       ];
     } catch (e) {
       return [];
@@ -303,7 +297,7 @@ export default function Dashboard({
               <div>
                 <span className="text-[9px] font-bold text-[#215893] uppercase tracking-widest block">Team Presence Tracker</span>
                 <h3 className="text-2xl font-black font-display text-slate-900 tracking-tight mt-1.5">
-                  {attendance.filter(a => a.date === todayDateStr && !a.checkOutTime).length} Active Staff
+                  {attendance.filter(a => a.date === todayDateStr && a.status !== 'Absent' && a.checkInTime && !a.checkOutTime).length} Active Staff
                 </h3>
                 <p className="text-[10px] font-semibold text-slate-500 mt-0.5">
                   Today: {attendance.filter(a => a.date === todayDateStr).length} present of {staffList.filter(s => !s.isArchived).length} total roster
@@ -312,10 +306,10 @@ export default function Dashboard({
 
               {/* Punch-in lists */}
               <div className="space-y-2 max-h-[140px] overflow-y-auto pr-1">
-                {attendance.filter(a => a.date === todayDateStr && !a.checkOutTime).length === 0 ? (
+                {attendance.filter(a => a.date === todayDateStr && a.status !== 'Absent' && a.checkInTime && !a.checkOutTime).length === 0 ? (
                   <p className="text-[10px] text-slate-450 italic py-2">No staff members currently punched in.</p>
                 ) : (
-                  attendance.filter(a => a.date === todayDateStr && !a.checkOutTime).map(att => {
+                  attendance.filter(a => a.date === todayDateStr && a.status !== 'Absent' && a.checkInTime && !a.checkOutTime).map(att => {
                     const staff = staffList.find(s => s.id === att.staffId);
                     if (!staff) return null;
                     const checkInTimeStr = att.checkInTime 
@@ -375,7 +369,7 @@ export default function Dashboard({
             </div>
 
             <div className="mt-4 flex gap-2 relative z-10 bg-transparent">
-              {!isPunchedIn && !isPunchedOut ? (
+              {!isPunchedIn ? (
                 <button
                   onClick={() => onPunchClick?.('in')}
                   className="flex-1 py-2.5 rounded-md bg-emerald-600 hover:bg-emerald-550 text-white text-[10px] font-black uppercase tracking-wider shadow-md shadow-emerald-100 transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"
@@ -560,7 +554,7 @@ export default function Dashboard({
                         id: `ann-${Date.now()}`,
                         text: newAnnouncementText,
                         author: currentUser?.name || 'Unknown',
-                        date: new Date().toISOString().split('T')[0]
+                        date: officeDay()
                       };
                       saveAnnouncements([newAnn, ...announcements]);
                       setNewAnnouncementText('');

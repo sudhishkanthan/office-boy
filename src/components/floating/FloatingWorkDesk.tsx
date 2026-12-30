@@ -385,7 +385,7 @@ export default function FloatingWorkDesk() {
 
                   {/* Punch Button Controller */}
                   <div className="mt-3 flex gap-2">
-                    {!state.isPunchedIn && !state.isPunchedOut ? (
+                    {!state.isPunchedIn ? (
                       <button
                         type="button"
                         onClick={() => handlePunch('in')}

@@ -1,3 +1,5 @@
+import { officeDay,addDays,paise,money,invoiceAmounts,splitTax,nextNumber,numberTaken,
+  postingDelta,ledgerTotal,invoicePayment,adjustClient,removeInvoices,supplyType } from '../lib/business';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { 
   CreditCard, Download, FileCheck, 
@@ -54,8 +56,8 @@ const convertNumberToWords = (amount: number): string => {
       return str.trim();
     };
 
-  let num = Math.floor(amount);
-  if (num === 0) return "Rupees Zero Only";
+  let num = Math.floor(paise(amount)/100);
+  const fraction = paise(amount)%100;
 
   let words = "";
 
@@ -79,7 +81,7 @@ const convertNumberToWords = (amount: number): string => {
     words += handle_hundreds(num);
   }
 
-  return "Rupees " + words.trim() + " Only";
+  return "Rupees " + (words.trim() || "Zero") + (fraction ? " and " + handle_hundreds(fraction) + " Paise" : "") + " Only";
 };
 
 export default function Billing({ 
@@ -161,13 +163,13 @@ export default function Billing({
       return;
     }
     // Check duplicate
-    const isDuplicate = invoices.some(inv => inv.id !== selectedInvoice.id && inv.invoiceNumber.toLowerCase() === cleanNum.toLowerCase());
+    const isDuplicate = numberTaken(invoices,cleanNum,selectedInvoice.id);
     if (isDuplicate) {
       alert(`The invoice number "${cleanNum}" is already in use by another invoice.`);
       return;
     }
 
-    const oldNum = selectedInvoice.invoiceNumber;
+
 
     // Update Invoices list
     setInvoices(prev => prev.map(inv => {
@@ -183,11 +185,8 @@ export default function Billing({
     // Update double-entry ledger references
     if (setTransactions && transactions) {
       setTransactions(prev => prev.map(tx => {
-        let desc = tx.description;
-        if (desc.includes(oldNum)) {
-          desc = desc.replaceAll(oldNum, cleanNum);
-        }
-        return { ...tx, description: desc };
+        return invoicePayment(tx,selectedInvoice)
+          ? {...tx,invoiceId:selectedInvoice.id,description:'Payment received for Invoice '+cleanNum} : tx;
       }));
     }
 
@@ -225,14 +224,12 @@ export default function Billing({
 
   // ── Unified Financial Stats Calculations ──────────────────────────────────────
   const billingStats = useMemo(() => {
-    const totalBilled = clients.reduce((acc, curr) => acc + (curr.totalBilled || 0), 0);
-    const totalCollected = clients.reduce((acc, curr) => acc + (curr.totalPaid || 0), 0);
-    const totalOutstanding = clients.reduce((acc, curr) => acc + (curr.balance || 0), 0);
+    const totalBilled = clients.reduce((acc, curr) => acc + paise(curr.totalBilled || 0), 0)/100;
+    const totalCollected = clients.reduce((acc, curr) => acc + paise(curr.totalPaid || 0), 0)/100;
+    const totalOutstanding = clients.reduce((acc, curr) => acc + paise(curr.balance || 0), 0)/100;
 
     // Cash flow metrics from Ledger
-    const totalReceived = transactions.filter(t => t.type === 'Credit').reduce((acc, curr) => acc + curr.amount, 0);
-    const totalSpent = transactions.filter(t => t.type === 'Debit').reduce((acc, curr) => acc + curr.amount, 0);
-    const cashInHand = totalReceived - totalSpent;
+    const cashInHand = ledgerTotal(transactions);
 
     // Liquidity score: collection efficiency
     const collectionEfficiency = totalBilled > 0 ? Math.round((totalCollected / totalBilled) * 100) : 100;
@@ -374,17 +371,13 @@ export default function Billing({
     else if (terms === 'Net 45') days = 45;
     else if (terms === 'Net 60') days = 60;
     
-    const dateObj = dateStr ? new Date(dateStr) : new Date();
-    if (days > 0) {
-      dateObj.setDate(dateObj.getDate() + days);
-    }
-    return dateObj.toISOString().split('T')[0];
+    return addDays(dateStr || officeDay(),days);
   };
 
   useEffect(() => {
     if (showAddInvoiceModal) {
-      const defaultNumber = `INV-${String(invoices.length + 1).padStart(6, '0')}`;
-      const defaultDate = new Date().toISOString().split('T')[0];
+      const defaultNumber = nextNumber(invoices);
+      const defaultDate = officeDay();
       setNewInvoice({
         clientId: '',
         invoiceNumber: defaultNumber,
@@ -402,42 +395,47 @@ export default function Billing({
   const handleCreateInvoice = () => {
     if (!newInvoice.clientId) return;
     const client = clients.find(c => c.id === newInvoice.clientId);
-    const base = newInvoice.items.reduce((sum, item) => sum + item.amount, 0);
+    if (!client) return;
+    const invoiceNumber = newInvoice.invoiceNumber.trim() || nextNumber(invoices);
+    if (numberTaken(invoices,invoiceNumber)) return alert('Invoice number already in use.');
+    if (newInvoice.items.some(item => !Number.isFinite(item.amount) || item.amount<0))
+      return alert('Enter valid non-negative amounts.');
+    const {base,gst,total} = invoiceAmounts(newInvoice.items,hasGstEnabled);
+    if (base <= 0) return alert('Enter a positive invoice amount.');
     const gstRate = hasGstEnabled ? 18 : 0;
-    const gst = hasGstEnabled ? Math.round(base * 0.18) : 0;
-    const total = base + gst;
+    if (newInvoice.dueDate && newInvoice.date && newInvoice.dueDate < newInvoice.date)
+      return alert('Due date cannot precede the invoice date.');
 
     const inv: Invoice = {
-      id: `inv-${Date.now()}`,
-      invoiceNumber: newInvoice.invoiceNumber || `INV-${String(invoices.length + 1).padStart(6, '0')}`,
+      id: 'inv-'+crypto.randomUUID(),
+      invoiceNumber,
       clientId: newInvoice.clientId,
       baseAmount: base,
       gstAmount: gst,
       gstRate: gstRate,
       amount: total,
       status: newInvoice.status,
-      date: newInvoice.date || new Date().toISOString().split('T')[0],
-      dueDate: newInvoice.dueDate || new Date().toISOString().split('T')[0],
+      postedToClient: newInvoice.status !== 'Draft',
+      date: newInvoice.date || officeDay(),
+      dueDate: newInvoice.dueDate || officeDay(),
       terms: newInvoice.terms,
       clientAddress: newInvoice.clientAddress || 'Address on file',
       clientGst: newInvoice.clientGst || client?.gstNumber || '',
       items: newInvoice.items.map(item => ({ 
         description: item.description, 
-        amount: item.amount,
+        amount: money(item.amount),
         qty: item.qty,
-        rate: item.rate,
+        rate: money(item.rate),
         unit: item.unit
       }))
     };
 
     setInvoices([inv, ...invoices]);
 
-    // Update client balance (billed total increases, paid total stays same if draft/sent, increases if paid)
+    // Drafts are posted only when issued.
     setClients(prev => prev.map(c => {
       if (c.id === inv.clientId) {
-        const billed = (c.totalBilled || 0) + inv.amount;
-        const paid = inv.status === 'Paid' ? (c.totalPaid || 0) + inv.amount : (c.totalPaid || 0);
-        return { ...c, totalBilled: billed, totalPaid: paid, balance: billed - paid };
+        return adjustClient(c,inv.postedToClient ? inv.amount : 0,inv.status==='Paid' ? inv.amount : 0);
       }
       return c;
     }));
@@ -445,7 +443,8 @@ export default function Billing({
     // If invoice is created as Paid, auto-record a credit transaction in the ledger
     if (inv.status === 'Paid') {
       const tx: Transaction = {
-        id: `tx-auto-${Date.now()}`,
+        id: 'tx-auto-'+inv.id,
+        invoiceId: inv.id,
         date: inv.date,
         clientId: inv.clientId,
         type: 'Credit',
@@ -454,7 +453,7 @@ export default function Billing({
         description: `Payment received for Invoice ${inv.invoiceNumber}`,
         paymentMode: 'Bank'
       };
-      setTransactions(prev => [tx, ...prev]);
+      setTransactions(prev => [tx,...prev.filter(row=>!invoicePayment(row,inv))]);
     }
 
     setShowAddInvoiceModal(false);
@@ -478,23 +477,17 @@ export default function Billing({
     const oldStatus = inv.status;
     if (oldStatus === newStatus) return;
 
-    setInvoices(prev => prev.map(i => i.id === invoiceId ? { ...i, status: newStatus } : i));
-
-    // Handle balance syncing when invoice transitions to/from Paid
+    const delta = postingDelta(inv,newStatus);
+    setInvoices(prev => prev.map(i => i.id === invoiceId
+      ? {...i,status:newStatus,postedToClient:newStatus !== 'Draft'} : i));
+    setClients(prev => prev.map(c => c.id === inv.clientId
+      ? adjustClient(c,delta.billed,delta.paid) : c));
     if (newStatus === 'Paid') {
-      setClients(prev => prev.map(c => {
-        if (c.id === inv.clientId) {
-          const billed = c.totalBilled || 0;
-          const paid = (c.totalPaid || 0) + inv.amount;
-          return { ...c, totalPaid: paid, balance: billed - paid };
-        }
-        return c;
-      }));
-
       // Auto transaction entry in ledger
       const tx: Transaction = {
-        id: `tx-auto-${Date.now()}`,
-        date: new Date().toISOString().split('T')[0],
+        id: 'tx-auto-'+inv.id,
+        invoiceId: inv.id,
+        date: officeDay(),
         clientId: inv.clientId,
         type: 'Credit',
         category: 'Service Fee',
@@ -502,49 +495,25 @@ export default function Billing({
         description: `Payment received for Invoice ${inv.invoiceNumber}`,
         paymentMode: 'Bank'
       };
-      setTransactions(prev => [tx, ...prev]);
+      setTransactions(prev => [tx,...prev.filter(row=>!invoicePayment(row,inv))]);
     } else if (oldStatus === 'Paid') {
-      setClients(prev => prev.map(c => {
-        if (c.id === inv.clientId) {
-          const billed = c.totalBilled || 0;
-          const paid = Math.max(0, (c.totalPaid || 0) - inv.amount);
-          return { ...c, totalPaid: paid, balance: billed - paid };
-        }
-        return c;
-      }));
       // Remove the auto-generated transaction
-      setTransactions(prev => prev.filter(t => t.description !== `Payment received for Invoice ${inv.invoiceNumber}`));
+      setTransactions(prev => prev.filter(t => !invoicePayment(t,inv)));
     }
   }, [invoices, setInvoices, setClients, setTransactions]);
 
   const handleDeleteInvoice = (id: string) => {
     const invToDelete = invoices.find(i => i.id === id);
     if (invToDelete) {
-      setClients(prev => prev.map(c => {
-        if (c.id === invToDelete.clientId) {
-          const billed = Math.max(0, (c.totalBilled || 0) - invToDelete.amount);
-          const paid = invToDelete.status === 'Paid' ? Math.max(0, (c.totalPaid || 0) - invToDelete.amount) : (c.totalPaid || 0);
-          return { ...c, totalBilled: billed, totalPaid: paid, balance: billed - paid };
-        }
-        return c;
-      }));
-      if (invToDelete.status === 'Paid') {
-        setTransactions(prev => prev.filter(t => t.description !== `Payment received for Invoice ${invToDelete.invoiceNumber}`));
-      }
+      setClients(prev => removeInvoices(prev,[invToDelete]));
+      setTransactions(prev => prev.filter(t => !invoicePayment(t,invToDelete)));
     }
     setInvoices(invoices.filter(i => i.id !== id));
   };
 
   const handleClearAllInvoices = () => {
-    // Revert client billing numbers representing invoices
-    setClients(prev => prev.map(c => ({
-      ...c,
-      totalBilled: 0,
-      totalPaid: 0,
-      balance: 0
-    })));
-    // Remove auto-generated payments from transactions ledger
-    setTransactions(prev => prev.filter(t => !t.description.startsWith('Payment received for Invoice')));
+    setClients(prev => removeInvoices(prev,invoices));
+    setTransactions(prev => prev.filter(t => !invoices.some(inv=>invoicePayment(t,inv))));
     setInvoices([]);
   };
 
@@ -1228,9 +1197,7 @@ export default function Billing({
 
               {/* Autocomputed GST Details */}
               {(() => {
-                const baseAmount = newInvoice.items.reduce((sum, item) => sum + item.amount, 0);
-                const gstAmount = hasGstEnabled ? Math.round(baseAmount * 0.18) : 0;
-                const totalAmount = baseAmount + gstAmount;
+                const {base:baseAmount,gst:gstAmount,total:totalAmount} = invoiceAmounts(newInvoice.items,hasGstEnabled);
                 return (
                   <div className="bg-slate-50 p-4 rounded-md border border-slate-100 space-y-2">
                      <div className="flex justify-between text-[10px] font-bold text-slate-400 uppercase tracking-widest">
@@ -1412,7 +1379,7 @@ export default function Billing({
                       >
                         <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Dispatch & Compliance Details:</span>
                         <div className="space-y-1 text-[11px]">
-                          <p><span className="text-slate-500">Place of Supply:</span> <strong>{clientGstStr && !clientGstStr.startsWith("33") ? "Inter-State Supply" : "33 - Tamil Nadu"}</strong></p>
+                          <p><span className="text-slate-500">Place of Supply:</span> <strong>{supplyType(activeCompany?.gstNumber,clientGstStr).interstate ? "Inter-State Supply" : supplyType(activeCompany?.gstNumber,clientGstStr).localLabel}</strong></p>
                           <p><span className="text-slate-500">Reverse Charge:</span> <strong>No</strong></p>
                           <p><span className="text-slate-500">Terms of Payment:</span> <span className="font-semibold text-slate-800">{selectedInvoice.terms || invoiceTermsVal}</span></p>
                         </div>
@@ -1552,7 +1519,7 @@ export default function Billing({
                         {selectedInvoice.gstAmount > 0 && (() => {
                           const invoiceClient = clients.find(c => String(c.id) === String(selectedInvoice.clientId));
                           const clientGstStr = selectedInvoice.clientGst || invoiceClient?.gstNumber || "";
-                          const isInterstate = clientGstStr && !clientGstStr.startsWith("33");
+                          const isInterstate = supplyType(activeCompany?.gstNumber,clientGstStr).interstate;
                           
                           if (isInterstate) {
                             return (
@@ -1564,19 +1531,19 @@ export default function Billing({
                               </tr>
                             );
                           } else {
-                            const splitGst = Math.round(selectedInvoice.gstAmount / 2 * 100) / 100;
+                            const [cgst,sgst] = splitTax(selectedInvoice.gstAmount);
                             return (
                               <>
                                 <tr style={{ borderBottom: `1px solid ${docBorderColor}` }}>
                                   <td className="py-1.5 px-3 text-slate-600 font-semibold">CGST (9%):</td>
                                   <td className="py-1.5 px-3 text-right font-mono font-semibold text-slate-700">
-                                    ₹{splitGst.toFixed(2)}
+                                    ₹{cgst.toFixed(2)}
                                   </td>
                                 </tr>
                                 <tr style={{ borderBottom: `1px solid ${docBorderColor}` }}>
                                   <td className="py-1.5 px-3 text-slate-600 font-semibold">SGST (9%):</td>
                                   <td className="py-1.5 px-3 text-right font-mono font-semibold text-slate-700">
-                                    ₹{splitGst.toFixed(2)}
+                                    ₹{sgst.toFixed(2)}
                                   </td>
                                 </tr>
                               </>
@@ -1666,36 +1633,8 @@ export default function Billing({
                   {selectedInvoice.status !== 'Paid' ? (
                     <button
                       onClick={() => {
-                        // 1. Mark invoice as Paid
-                        const updatedInvoices = invoices.map(inv => 
-                          inv.id === selectedInvoice.id ? { ...inv, status: 'Paid' as const } : inv
-                        );
-                        setInvoices(updatedInvoices);
-                        setSelectedInvoice({ ...selectedInvoice, status: 'Paid' });
-
-                        // 2. Add credit transaction to double-entry ledger
-                        const newTx: Transaction = {
-                          id: `tx-billing-${Date.now()}`,
-                          date: new Date().toISOString().split('T')[0],
-                          description: `Payment Receipt - Invoice #${selectedInvoice.invoiceNumber}`,
-                          amount: selectedInvoice.amount,
-                          type: 'Credit',
-                          category: 'Service Fee',
-                          paymentMode: 'Bank',
-                          clientId: selectedInvoice.clientId
-                        };
-                        setTransactions([newTx, ...transactions]);
-
-                        // 3. Update client total paid/balance
-                        setClients(prev => prev.map(c => {
-                          if (c.id === selectedInvoice.clientId) {
-                            const paid = (c.totalPaid || 0) + selectedInvoice.amount;
-                            const billed = c.totalBilled || 0;
-                            return { ...c, totalPaid: paid, balance: billed - paid };
-                          }
-                          return c;
-                        }));
-
+                        handleUpdateInvoiceStatus(selectedInvoice.id,'Paid');
+                        setSelectedInvoice({...selectedInvoice,status:'Paid',postedToClient:true});
                         alert(`Invoice #${selectedInvoice.invoiceNumber} paid successfully. Logged Credit transaction of ₹${selectedInvoice.amount.toLocaleString()} into Bank Cash Ledger.`);
                       }}
                       className="w-full py-2 bg-emerald-600 hover:bg-emerald-550 text-white rounded-lg text-[9px] font-black uppercase tracking-wider shadow-sm flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"
@@ -2332,9 +2271,9 @@ export function BillingAnalytics({
 
   const invoiceStats = useMemo(() => {
     const validInvoices = invoices.filter(inv => inv.status !== 'Draft');
-    const totalInvoiced = validInvoices.reduce((sum, inv) => sum + inv.amount, 0);
-    const totalCollected = invoices.filter(inv => inv.status === 'Paid').reduce((sum, inv) => sum + inv.amount, 0);
-    const totalOutstanding = invoices.filter(inv => inv.status === 'Sent' || inv.status === 'Overdue').reduce((sum, inv) => sum + inv.amount, 0);
+    const totalInvoiced = validInvoices.reduce((sum, inv) => sum + paise(inv.amount), 0)/100;
+    const totalCollected = invoices.filter(inv => inv.status === 'Paid').reduce((sum, inv) => sum + paise(inv.amount), 0)/100;
+    const totalOutstanding = invoices.filter(inv => inv.status === 'Sent' || inv.status === 'Overdue').reduce((sum, inv) => sum + paise(inv.amount), 0)/100;
     const collectionRate = totalInvoiced > 0 ? Math.round((totalCollected / totalInvoiced) * 100) : 100;
     
     return {

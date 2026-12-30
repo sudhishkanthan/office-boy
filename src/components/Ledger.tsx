@@ -1,3 +1,4 @@
+import { officeDay,money,ledgerTotal,adjustClient,linkedPayment,clearManualCredits } from '../lib/business';
 import React, { useState, useEffect, useMemo } from 'react';
 import { 
   ArrowUpRight, ArrowDownRight, Printer, Search, Filter, 
@@ -61,27 +62,11 @@ export default function Ledger({
 
   // ── Financial metrics ─────────────────────────────────────────────────────
   const ledgerMetrics = useMemo(() => {
-    const bankBalance = transactions
-      .filter(t => t.paymentMode === 'Bank')
-      .reduce((acc, curr) => acc + (curr.type === 'Credit' ? curr.amount : -curr.amount), 0);
-
-    const upiBalance = transactions
-      .filter(t => t.paymentMode === 'UPI')
-      .reduce((acc, curr) => acc + (curr.type === 'Credit' ? curr.amount : -curr.amount), 0);
-
-    const cashBalance = transactions
-      .filter(t => t.paymentMode === 'Cash')
-      .reduce((acc, curr) => acc + (curr.type === 'Credit' ? curr.amount : -curr.amount), 0);
-
-    const totalReceived = transactions
-      .filter(t => t.type === 'Credit')
-      .reduce((acc, curr) => acc + curr.amount, 0);
-
-    const totalSpent = transactions
-      .filter(t => t.type === 'Debit')
-      .reduce((acc, curr) => acc + curr.amount, 0);
-
-    const netBalance = totalReceived - totalSpent;
+    const bankBalance = ledgerTotal(transactions.filter(t=>t.paymentMode==='Bank'));
+    const upiBalance = ledgerTotal(transactions.filter(t=>t.paymentMode==='UPI'));
+    const cashBalance = ledgerTotal(transactions.filter(t=>t.paymentMode==='Cash'));
+    const totalReceived = ledgerTotal(transactions.filter(t=>t.type==='Credit'));
+    const netBalance = ledgerTotal(transactions);
     const liquidityScore = totalReceived > 0 ? Math.min(100, Math.max(0, (netBalance / totalReceived) * 100)) : 100;
 
     return {
@@ -93,13 +78,13 @@ export default function Ledger({
   }, [transactions]);
 
   const handleAddTransaction = () => {
-    if (!newTx.description || newTx.amount <= 0) return;
+    if (!newTx.description.trim() || !Number.isFinite(newTx.amount) || money(newTx.amount) <= 0) return;
 
     const tx: Transaction = {
       id: `tx-${Date.now()}`,
-      date: new Date().toISOString().split('T')[0],
+      date: officeDay(),
       description: newTx.description,
-      amount: newTx.amount,
+      amount: money(newTx.amount),
       type: newTx.type,
       category: newTx.category,
       paymentMode: newTx.paymentMode,
@@ -112,9 +97,7 @@ export default function Ledger({
     if (tx.type === 'Credit' && tx.clientId) {
       setClients(prev => prev.map(c => {
         if (c.id === tx.clientId) {
-          const paid = (c.totalPaid || 0) + tx.amount;
-          const billed = c.totalBilled || 0;
-          return { ...c, totalPaid: paid, balance: billed - paid };
+          return adjustClient(c,0,tx.amount);
         }
         return c;
       }));
@@ -133,13 +116,12 @@ export default function Ledger({
 
   const handleDeleteTransaction = (id: string) => {
     const txToDelete = transactions.find(t => t.id === id);
+    if (txToDelete && linkedPayment(txToDelete)) return alert('This entry is linked to an invoice or payroll record.');
     if (txToDelete && txToDelete.type === 'Credit' && txToDelete.clientId) {
       // Revert payment from client balance
       setClients(prev => prev.map(c => {
         if (c.id === txToDelete.clientId) {
-          const paid = Math.max(0, (c.totalPaid || 0) - txToDelete.amount);
-          const billed = c.totalBilled || 0;
-          return { ...c, totalPaid: paid, balance: billed - paid };
+          return adjustClient(c,0,-txToDelete.amount);
         }
         return c;
       }));
@@ -148,13 +130,8 @@ export default function Ledger({
   };
 
   const handleClearAllHistory = () => {
-    // Reset all client payment collections to 0 (billed amounts stay intact)
-    setClients(prev => prev.map(c => ({ 
-      ...c, 
-      totalPaid: 0, 
-      balance: c.totalBilled || 0 
-    })));
-    setTransactions([]);
+    setClients(prev => clearManualCredits(prev,transactions));
+    setTransactions(prev => prev.filter(linkedPayment));
   };
 
   const exportToTallyXML = () => {
@@ -267,7 +244,7 @@ export default function Ledger({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `tally_import_${new Date().toISOString().split('T')[0]}.xml`;
+    link.download = `tally_import_${officeDay()}.xml`;
     link.click();
     URL.revokeObjectURL(url);
   };
@@ -334,7 +311,7 @@ export default function Ledger({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `zoho_books_import_${new Date().toISOString().split('T')[0]}.csv`;
+    link.download = `zoho_books_import_${officeDay()}.csv`;
     link.click();
     URL.revokeObjectURL(url);
   };
@@ -729,7 +706,7 @@ export default function Ledger({
 
             <button 
               onClick={handleAddTransaction}
-              disabled={!newTx.description || newTx.amount <= 0}
+              disabled={!newTx.description.trim() || !Number.isFinite(newTx.amount) || money(newTx.amount) <= 0}
               className={cn(
                 "w-full py-3 text-white rounded-2xl font-bold text-xs uppercase tracking-widest transition-all active:scale-98 shadow-md disabled:opacity-50 disabled:cursor-not-allowed",
                 newTx.type === 'Credit' 

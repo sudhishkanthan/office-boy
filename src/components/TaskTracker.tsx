@@ -1,3 +1,4 @@
+import { officeDay } from '../lib/business';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   CheckCircle2, Clock, PlayCircle, ClipboardList,
@@ -12,7 +13,7 @@ import {
 } from '../types/task';
 import { cn, exportToCSV } from '../lib/utils';
 import { getValidGoogleToken } from '../lib/googleDrive';
-import { validateWorkflowTransition } from '../lib/workflow';
+import { statusProgress, validateWorkflowTransition } from '../lib/workflow';
 import CustomSelect from './ui/CustomSelect';
 import { AnimatePresence, motion } from 'framer-motion';
 import WorkflowBuilder from './WorkflowBuilder';
@@ -111,9 +112,9 @@ export default function TaskTracker({
     type: 'GST' as Task['type'],
     assignedStaffIds: [] as string[],
     verificationCheckerId: '',
-    month: 'May',
-    year: '2024',
-    dueDate: new Date().toISOString().split('T')[0],
+    month: new Date(officeDay()).toLocaleString('en-US',{month:'long',timeZone:'UTC'}),
+    year: officeDay().slice(0,4),
+    dueDate: officeDay(),
     status: 'Pending' as TaskStatus,
     priority: 'Medium' as TicketPriority
   });
@@ -147,6 +148,11 @@ export default function TaskTracker({
       chat: []
     };
 
+    const initial = workflows.find(w=>w.isActive && w.associatedTaskType===task.type)?.stages[0];
+    if (initial && task.status !== initial.status) {
+      const validation = validateWorkflowTransition({...task,status:initial.status},task.status,workflows,documents);
+      if (!validation.allowed) return alert(validation.unmetConditions.join('\n'));
+    }
     setTasks([task, ...tasks]);
     setShowAddModal(false);
     setNewTask({
@@ -155,9 +161,9 @@ export default function TaskTracker({
       type: 'GST',
       assignedStaffIds: [],
       verificationCheckerId: '',
-      month: 'May',
-      year: '2024',
-      dueDate: new Date().toISOString().split('T')[0],
+      month: new Date(officeDay()).toLocaleString('en-US',{month:'long',timeZone:'UTC'}),
+      year: officeDay().slice(0,4),
+      dueDate: officeDay(),
       status: 'Pending',
       priority: 'Medium'
     });
@@ -175,7 +181,7 @@ export default function TaskTracker({
     setValidationError(null);
     setTasks(tasks.map(t => {
       if (t.id === id) {
-        const progress = newStatus === 'Completed' ? 100 : newStatus === 'Review' ? 75 : newStatus === 'In Progress' ? 25 : 0;
+        const progress = statusProgress(newStatus);
         return { ...t, status: newStatus, progress };
       }
       return t;

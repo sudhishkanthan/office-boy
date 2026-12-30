@@ -1,4 +1,7 @@
-import { Task, TaskStatus, Workflow, AppDocument, WorkflowCondition } from '../types/task';
+import type { Task, TaskStatus, Workflow, AppDocument, WorkflowCondition } from '../types/task';
+
+export const statusProgress = (status: TaskStatus) =>
+  ({Pending:0,'In Progress':25,Review:75,Completed:100})[status];
 
 export interface TransitionValidationResult {
   allowed: boolean;
@@ -24,9 +27,8 @@ export function validateWorkflowTransition(
   const currentStage = activeWorkflow.stages.find(s => s.status === task.status);
   const targetStage = activeWorkflow.stages.find(s => s.status === newStatus);
 
-  // If we can't find current or target stages in the workflow, default to allowed
   if (!currentStage || !targetStage) {
-    return { allowed: true, unmetConditions: [] };
+    return { allowed:false, unmetConditions:['The active workflow does not include this status.'] };
   }
 
   // If they are moving to the same status, allow it

@@ -1,3 +1,4 @@
+import { markAttendance, startAttendance, closeAttendance, payrollAmounts, officeDay, addDays } from '../lib/business';
 import React, { useState, useMemo, useEffect } from 'react';
 import { 
   User as UserIcon, Shield, BookOpen, Clock, MoreVertical, Calendar, 
@@ -163,13 +164,11 @@ export default function Team({
   const punchedOut = isPunchedOut(attendance, currentUser.id);
 
   const weeklyLoggedHours = React.useMemo(() => {
-    const oneWeekAgo = new Date();
-    oneWeekAgo.setDate(oneWeekAgo.getDate() - 7);
-    const oneWeekAgoStr = oneWeekAgo.toISOString().split('T')[0];
+    const oneWeekAgoStr = addDays(today,-6);
     return timesheets
-      .filter(t => t.date >= oneWeekAgoStr)
+      .filter(t => t.staffId === currentUser.id && t.date >= oneWeekAgoStr && t.date <= today)
       .reduce((sum, curr) => sum + curr.hours, 0);
-  }, [timesheets]);
+  }, [timesheets,today,currentUser.id]);
 
   // Search filtering state
   const [searchTerm, setSearchTerm] = useState('');
@@ -274,8 +273,8 @@ export default function Team({
   const [confirmDelete, setConfirmDelete] = useState({ isOpen: false, id: '' });
 
   // Payroll Calculation Month/Year Selector
-  const currentYear = new Date().getFullYear();
-  const currentMonth = new Date().getMonth() + 1; // 1-12
+  const currentYear = Number(today.slice(0,4));
+  const currentMonth = Number(today.slice(5,7)); // 1-12
   const [selectedMonth, setSelectedMonth] = useState<number>(currentMonth);
   const [selectedYear, setSelectedYear] = useState<number>(currentYear);
 
@@ -301,44 +300,19 @@ export default function Team({
     { value: 12, label: 'December' },
   ];
 
-  const getDaysInMonth = (m: number, y: number) => {
-    return new Date(y, m, 0).getDate();
-  };
-
   // Compute stats for Admin/Staff payroll calculations
+  const draftKey = (id: string) => JSON.stringify([activeCompanyId,selectedYear,selectedMonth,id]);
   const payrollRecords = useMemo(() => {
-    const daysInMonth = getDaysInMonth(selectedMonth, selectedYear);
     const targetPrefix = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
 
     return staffList.filter(s => !s.isArchived).map(staff => {
       const dbRecord = payroll.find(p => p.staffId === staff.id && p.month === selectedMonth && p.year === selectedYear);
 
-      // Find monthly attendance logs
-      const staffAtt = attendance.filter(a => a.staffId === staff.id && a.date.startsWith(targetPrefix));
-      const presentCount = staffAtt.filter(a => a.status === 'Present').length;
-      const absentCount = staffAtt.filter(a => a.status === 'Absent').length;
-      const halfDayCount = staffAtt.filter(a => a.status === 'Half Day').length;
-
-      const totalLogged = presentCount + absentCount + halfDayCount;
-      const attendanceRate = totalLogged > 0 
-        ? Math.round(((presentCount + (halfDayCount * 0.5)) / totalLogged) * 100)
-        : 100;
-
-      const baseSalary = staff.salary || 15000;
-      const dailyRate = baseSalary / 30; // standard payroll divisor
-
-      // Deductions calculation
-      const calculatedDeduction = Math.round((absentCount * dailyRate) + (halfDayCount * dailyRate * 0.5));
-
-      const bonus = dbRecord 
-        ? dbRecord.bonus 
-        : (payrollBonuses[staff.id] !== undefined ? payrollBonuses[staff.id] : 0);
-      
-      const adjustments = dbRecord 
-        ? dbRecord.adjustments 
-        : (payrollAdjustments[staff.id] !== undefined ? payrollAdjustments[staff.id] : 0);
-
-      const netSalary = Math.max(0, baseSalary - calculatedDeduction - adjustments + bonus);
+      if (dbRecord?.status === 'Paid') return dbRecord;
+      const staffAtt = attendance.filter(a => a.staffId === staff.id && a.date.startsWith(targetPrefix+'-'));
+      const baseSalary = staff.salary ?? 15000;
+      const bonus = payrollBonuses[draftKey(staff.id)] ?? dbRecord?.bonus ?? 0;
+      const adjustments = payrollAdjustments[draftKey(staff.id)] ?? dbRecord?.adjustments ?? 0;
 
       return {
         id: dbRecord?.id || `calc-${staff.id}-${selectedMonth}-${selectedYear}`,
@@ -346,14 +320,7 @@ export default function Team({
         staffName: staff.name,
         month: selectedMonth,
         year: selectedYear,
-        baseSalary,
-        attendanceRate,
-        absentDays: absentCount,
-        halfDays: halfDayCount,
-        deductions: calculatedDeduction,
-        bonus,
-        adjustments,
-        netSalary,
+        ...payrollAmounts(baseSalary,staffAtt,bonus,adjustments),
         status: dbRecord?.status || 'Pending' as const,
         paidAt: dbRecord?.paidAt,
         companyId: activeCompanyId || staff.companyId || ''
@@ -372,14 +339,9 @@ export default function Team({
 
   // Attendance handlers
   const handleCheckIn = () => {
+    if (todayEntry?.status === 'Absent') return alert('Ask your administrator to correct the absence before punching in.');
     if (punchedIn) return;
-    const newEntry: Attendance = {
-      id: todayEntry?.id || `att-${Date.now()}`,
-      staffId: currentUser.id,
-      date: today,
-      status: 'Present',
-      checkInTime: new Date().toISOString()
-    };
+    const newEntry = startAttendance(todayEntry,currentUser.id,activeCompanyId || currentUser.companyId || '');
     if (todayEntry) {
       setAttendance(attendance.map(a => (a.id === todayEntry.id ? newEntry : a)));
     } else {
@@ -390,22 +352,13 @@ export default function Team({
 
   const handleCheckOut = () => {
     if (!todayEntry || punchedOut) return;
-    const checkOutDate = new Date();
+    const result = closeAttendance(todayEntry);
+    if (!result) return;
     const compId = activeCompanyId || currentUser.companyId || '';
-    const updated: Attendance = {
-      ...todayEntry,
-      checkOutTime: checkOutDate.toISOString(),
-      companyId: compId
-    };
-    setAttendance(attendance.map(a => (a.id === todayEntry.id ? updated : a)));
+    setAttendance(attendance.map(a => a.id === todayEntry.id ? result.updated : a));
+    const elapsedHours = result.hours;
+    const todayStr = todayEntry.date;
 
-    const checkIn = new Date(todayEntry.checkInTime || checkOutDate.toISOString());
-    let elapsedHours = Number(((checkOutDate.getTime() - checkIn.getTime()) / (1000 * 60 * 60)).toFixed(2));
-    if (elapsedHours < 0.1) {
-      elapsedHours = 0.1;
-    }
-    const todayStr = today;
-    
     const existingTimesheet = timesheets.find(t => 
       t.staffId === currentUser.id && 
       t.date === todayStr &&
@@ -716,7 +669,7 @@ export default function Team({
   
   const handleLogTimesheet = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!tsHours || tsHours <= 0) {
+    if (!Number.isFinite(tsHours) || tsHours <= 0 || tsHours > 24) {
       alert('Please enter valid hours.');
       return;
     }
@@ -771,7 +724,10 @@ export default function Team({
 
   // Process payroll payment & create general ledger debit transaction
   const handleProcessPayroll = (record: typeof payrollRecords[0]) => {
-    const payId = record.id.startsWith('calc-') ? `pay-${Date.now()}` : record.id;
+    if (payroll.some(p => p.status === 'Paid' && p.staffId === record.staffId &&
+        p.month === record.month && p.year === record.year)) return;
+    const payId = record.id.startsWith('calc-')
+      ? `pay-${activeCompanyId}-${record.staffId}-${record.year}-${record.month}` : record.id;
     const paidRecord: PayrollRecord = {
       id: payId,
       staffId: record.staffId,
@@ -787,7 +743,7 @@ export default function Team({
       adjustments: record.adjustments,
       netSalary: record.netSalary,
       status: 'Paid',
-      paidAt: new Date().toISOString().split('T')[0],
+      paidAt: officeDay(),
       companyId: activeCompanyId || currentUser.companyId || ''
     };
 
@@ -799,10 +755,10 @@ export default function Team({
     }
 
     // Generate Ledger Debit Transaction & sync it to Billing/Ledger
-    const txId = `tx-payroll-${Date.now()}`;
+    const txId = `tx-payroll-${payId}`;
     const newTx: Transaction = {
       id: txId,
-      date: new Date().toISOString().split('T')[0],
+      date: officeDay(),
       type: 'Debit',
       category: 'Staff Salary',
       amount: record.netSalary,
@@ -811,7 +767,7 @@ export default function Team({
     };
 
     if (transactions && setTransactions) {
-      setTransactions([newTx, ...transactions]);
+      setTransactions(prev => [newTx, ...prev.filter(tx=>tx.id !== txId)]);
     }
 
     alert(`Payroll payout processed successfully for ${record.staffName}. Debit transaction logged in company book.`);
@@ -1942,7 +1898,7 @@ export default function Team({
                             <td className="px-6 py-4 font-bold text-[#215893]">{entry.staffName}</td>
                             <td className="px-6 py-4 font-mono text-xs text-slate-500">{entry.date}</td>
                             <td className="px-6 py-4 text-slate-800">{entry.taskTitle || 'General Operations'}</td>
-                            <td className="px-6 py-4 text-right font-mono font-bold text-slate-700">{entry.hours}h</td>
+                            <td className="px-6 py-4 text-right font-mono font-bold text-slate-700">{Number(entry.hours.toFixed(4))}h</td>
                             <td className="px-6 py-4 text-slate-500 max-w-xs truncate">{entry.description}</td>
                             <td className="px-6 py-4 text-center">
                               <span className={cn(
@@ -2094,15 +2050,7 @@ export default function Team({
                             <div className="flex items-center justify-end gap-1.5">
                               <button
                                 onClick={() => {
-                                  const key = `att-${Date.now()}`;
-                                  const mockEntry: Attendance = {
-                                    id: log?.id || key,
-                                    staffId: staff.id,
-                                    date: today,
-                                    status: 'Present',
-                                    checkInTime: new Date().toISOString()
-                                  };
-                                  setAttendance(log ? attendance.map(a => a.id === log.id ? mockEntry : a) : [...attendance, mockEntry]);
+                                  setAttendance(prev => markAttendance(prev,staff.id,today,activeCompanyId || staff.companyId || '', 'Present'));
                                 }}
                                 className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-750 text-[9px] font-bold uppercase rounded border border-emerald-200/50 transition-colors cursor-pointer"
                               >
@@ -2110,15 +2058,7 @@ export default function Team({
                               </button>
                               <button
                                 onClick={() => {
-                                  const key = `att-${Date.now()}`;
-                                  const mockEntry: Attendance = {
-                                    id: log?.id || key,
-                                    staffId: staff.id,
-                                    date: today,
-                                    status: 'Half Day',
-                                    checkInTime: new Date().toISOString()
-                                  };
-                                  setAttendance(log ? attendance.map(a => a.id === log.id ? mockEntry : a) : [...attendance, mockEntry]);
+                                  setAttendance(prev => markAttendance(prev,staff.id,today,activeCompanyId || staff.companyId || '', 'Half Day'));
                                 }}
                                 className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-750 text-[9px] font-bold uppercase rounded border border-amber-200/50 transition-colors cursor-pointer"
                               >
@@ -2126,9 +2066,7 @@ export default function Team({
                               </button>
                               <button
                                 onClick={() => {
-                                  if (log) {
-                                    setAttendance(attendance.filter(a => a.id !== log.id));
-                                  }
+                                  setAttendance(prev => markAttendance(prev,staff.id,today,activeCompanyId || staff.companyId || '', 'Absent'));
                                 }}
                                 className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-650 text-[9px] font-bold uppercase rounded transition-colors cursor-pointer"
                               >
@@ -2303,7 +2241,7 @@ export default function Team({
                                   placeholder="0"
                                   onChange={(e) => {
                                     const val = Math.max(0, Number(e.target.value));
-                                    setPayrollBonuses(prev => ({ ...prev, [record.staffId]: val }));
+                                    setPayrollBonuses(prev => ({ ...prev, [draftKey(record.staffId)]: val }));
                                   }}
                                   className="w-20 pl-5 pr-1 py-1 text-center border border-slate-200 rounded-md text-xs font-semibold text-slate-700 bg-slate-50"
                                 />
@@ -2322,7 +2260,7 @@ export default function Team({
                                   placeholder="0"
                                   onChange={(e) => {
                                     const val = Math.max(0, Number(e.target.value));
-                                    setPayrollAdjustments(prev => ({ ...prev, [record.staffId]: val }));
+                                    setPayrollAdjustments(prev => ({ ...prev, [draftKey(record.staffId)]: val }));
                                   }}
                                   className="w-20 pl-5 pr-1 py-1 text-center border border-slate-200 rounded-md text-xs font-semibold text-slate-700 bg-slate-50"
                                 />
@@ -2448,15 +2386,15 @@ export default function Team({
                 <div className="flex items-center gap-3">
                   <button
                     onClick={handleCheckIn}
-                    disabled={punchedIn || punchedOut}
+                    disabled={punchedIn}
                     className={cn(
                       "px-6 py-3.5 rounded-md font-black text-xs uppercase tracking-widest transition-all active:scale-95 shadow-md border cursor-pointer",
-                      punchedIn || punchedOut
+                      punchedIn
                         ? "bg-slate-50 text-slate-400 border-slate-200 cursor-not-allowed"
                         : "bg-emerald-500 border-emerald-600 text-white shadow-emerald-500/10 hover:bg-emerald-600"
                     )}
                   >
-                    {punchedIn ? 'Punched In' : punchedOut ? 'Punched Out' : 'Punch In'}
+                    {punchedIn ? 'Punched In' : 'Punch In'}
                   </button>
                   
                   {punchedIn && (
@@ -2627,7 +2565,7 @@ export default function Team({
                         <div key={ts.id} className="border border-slate-100 bg-slate-50 rounded-md p-3.5 flex items-center justify-between text-xs">
                           <div className="space-y-0.5">
                             <div className="font-bold text-slate-800">{ts.taskTitle || 'General Office Operations'}</div>
-                            <div className="text-slate-400 text-[10px] font-semibold">{ts.date} • {ts.hours} hours logged</div>
+                            <div className="text-slate-400 text-[10px] font-semibold">{ts.date} • {Number(ts.hours.toFixed(4))} hours logged</div>
                           </div>
                           
                           <span className={cn(
@@ -2720,7 +2658,7 @@ export default function Team({
                   <Landmark className="w-7 h-7" />
                   <div>
                     <span className="text-[9px] font-black uppercase tracking-wider text-slate-400">Base Monthly Salary</span>
-                    <h4 className="text-xl font-black font-mono mt-0.5">₹{(currentUser.salary || 15000).toLocaleString()}/mo</h4>
+                    <h4 className="text-xl font-black font-mono mt-0.5">₹{(currentUser.salary ?? 15000).toLocaleString()}/mo</h4>
                   </div>
                 </div>
               </div>

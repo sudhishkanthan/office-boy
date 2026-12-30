@@ -1,3 +1,5 @@
+import { startAttendance,closeAttendance } from './lib/business';
+import { validateWorkflowTransition, statusProgress } from './lib/workflow';
 import { createCompanyReader, collections, mayOpen, scoped, replaceScoped } from './lib/companySync';
 /**
  * @license
@@ -17,7 +19,6 @@ import Documents from './components/Documents';
 import CompanyManagement from './components/CompanyManagement';
 import TaskDetail from './components/TaskDetail';
 import WorkflowBuilder from './components/WorkflowBuilder';
-import { validateWorkflowTransition } from './lib/workflow';
 import { SplashScreen } from './components/SplashScreen';
 import { cn } from './lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
@@ -370,7 +371,7 @@ export default function App() {
   const [isCalendarOpen, setIsCalendarOpen] = useState(false);
   const [calendarDrawerTab, setCalendarDrawerTab] = useState<'tasks' | 'compliance'>('tasks');
   const [currentCalDate, setCurrentCalDate] = useState<Date>(new Date());
-  const [selectedCalDay, setSelectedCalDay] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [selectedCalDay, setSelectedCalDay] = useState<string>(getTodayDateString());
   const [autoOpenDocTaskId, setAutoOpenDocTaskId] = useState<string | null>(null);
   const [autoOpenDocClientId, setAutoOpenDocClientId] = useState<string | null>(null);
   const [activeCompanyId, setActiveCompanyId] = useState<string>('');
@@ -724,21 +725,13 @@ export default function App() {
 
   const handleWorkdeskPunch = (action: 'in' | 'out') => {
     if (!user) return;
-    const today = getTodayDateString();
     const existing = getTodayAttendance(attendanceRef.current, user.id);
     const compId = activeCompanyId || user.companyId || '';
 
     if (action === 'in') {
-      if (existing && !existing.checkOutTime) return;
-      const newEntry: Attendance = {
-        id: existing?.id || `att-${Date.now()}`,
-        staffId: user.id,
-        date: today,
-        status: 'Present',
-        checkInTime: new Date().toISOString(),
-        checkOutTime: undefined,
-        companyId: compId
-      };
+      if (existing?.status === 'Absent') return alert('Ask your administrator to correct the absence before punching in.');
+      if (existing?.checkInTime && !existing.checkOutTime) return;
+      const newEntry = startAttendance(existing,user.id,compId);
       if (existing) {
         setAttendance(attendanceRef.current.map(a => (a.id === existing.id ? newEntry : a)));
       } else {
@@ -748,21 +741,11 @@ export default function App() {
     }
 
     if (!existing || existing.checkOutTime) return;
-    const checkOutDate = new Date();
-    const updated: Attendance = {
-      ...existing,
-      checkOutTime: checkOutDate.toISOString(),
-      companyId: compId
-    };
-    setAttendance(attendanceRef.current.map(a => (a.id === existing.id ? updated : a)));
-
-    // Automatically set/update timesheet entries
-    const checkIn = new Date(existing.checkInTime || checkOutDate);
-    let elapsedHours = Number(((checkOutDate.getTime() - checkIn.getTime()) / (1000 * 60 * 60)).toFixed(2));
-    if (elapsedHours < 0.1) {
-      elapsedHours = 0.1; // Enforce minimum of 0.1h so it's captured in history
-    }
-    const todayStr = today;
+    const result = closeAttendance(existing);
+    if (!result) return;
+    const elapsedHours = result.hours;
+    const todayStr = existing.date;
+    setAttendance(attendanceRef.current.map(a => a.id === existing.id ? result.updated : a));
 
     // Find only the auto-generated timesheet for today to avoid overwriting manual logs
     const existingTimesheet = timesheetsRef.current.find(t =>
@@ -847,7 +830,7 @@ export default function App() {
       timestamp: string;
     }> = [];
 
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getTodayDateString();
 
     // Get all tasks across all companies
     Object.keys(companyData).forEach(companyId => {
@@ -1037,7 +1020,7 @@ export default function App() {
       isToday: boolean;
     }> = [];
 
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getTodayDateString();
 
     // Leading days from previous month
     for (let i = firstDayIndex - 1; i >= 0; i--) {
@@ -1740,7 +1723,11 @@ export default function App() {
     });
 
     const unsubUpdateTask = workdesk.onUpdateTask?.(({ taskId, status }) => {
-      setTasks(prev => prev.map(t => (t.id === taskId ? { ...t, status } : t)));
+      const task = tasks.find(t => t.id === taskId);
+      if (!task) return;
+      const validation = validateWorkflowTransition(task,status,workflows,documents);
+      if (!validation.allowed) return alert(validation.unmetConditions.join('\n'));
+      setTasks(prev => prev.map(t => t.id === taskId ? { ...t,status,progress:statusProgress(status) } : t));
     });
 
     const unsubUpdateTicket = workdesk.onUpdateTicket?.(({ taskId, ticketId, status }) => {
@@ -1792,7 +1779,7 @@ export default function App() {
       unsubUpdateTicket?.();
       unsubSendChat?.();
     };
-  }, [user, attendance]);
+  }, [user, attendance, tasks, activeCompanyId, activeData.workflows, documents]);
 
   // Real-time Single Device Session Enforcement
   useEffect(() => {
@@ -1850,7 +1837,7 @@ export default function App() {
     if (!allowed || !user || user.role !== 'Staff' || !dataLoaded) return;
 
     const todayStr = getTodayDateString();
-    const hasPunchedToday = attendanceRef.current.some(a => a.staffId === user.id && a.date === todayStr);
+    const hasPunchedToday = !!getTodayAttendance(attendanceRef.current,user.id);
 
     if (!hasPunchedToday) {
       const compId = activeCompanyId || user.companyId || '';

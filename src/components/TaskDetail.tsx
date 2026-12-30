@@ -17,7 +17,7 @@ import {
 import { cn } from '../lib/utils';
 import CustomSelect from './ui/CustomSelect';
 import { isInappropriateContent } from '../lib/workdesk';
-import { validateWorkflowTransition } from '../lib/workflow';
+import { statusProgress, validateWorkflowTransition } from '../lib/workflow';
 import { getValidGoogleToken } from '../lib/googleDrive';
 
 const statusColorsMap: Record<TaskStatus, string> = {
@@ -821,7 +821,7 @@ export default function TaskDetail({
                     return;
                   }
                   setValidationError(null);
-                  const progress = newStatus === 'Completed' ? 100 : task.progress;
+                  const progress = statusProgress(newStatus);
                   handleUpdateField(
                     { status: newStatus, progress },
                     'Status Change',

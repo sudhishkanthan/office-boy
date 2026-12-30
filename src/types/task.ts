@@ -34,6 +34,7 @@ export interface Staff extends User {
 }
 
 export interface Attendance {
+  sessions?: {start:string;end?:string}[];
   id: string;
   staffId: string;
   date: string;
@@ -223,6 +224,7 @@ export interface InvoiceItem {
 }
 
 export interface Invoice {
+  postedToClient?: boolean;
   id: string;
   invoiceNumber: string;
   clientId: string;
@@ -249,6 +251,7 @@ export interface FirmSettings {
 }
 
 export interface Transaction {
+  invoiceId?: string;
   id: string;
   date: string;
   clientId?: string; 

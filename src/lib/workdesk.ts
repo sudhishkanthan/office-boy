@@ -1,17 +1,17 @@
-import { Attendance, Client, Task, User, WorkdeskState, WorkdeskTaskSummary } from '../types/task';
+import { officeDay,currentAttendance } from './business.ts';
+import type { Attendance, Client, Task, User, WorkdeskState, WorkdeskTaskSummary } from '../types/task';
 
 export function getTodayDateString(): string {
-  return new Date().toISOString().split('T')[0];
+  return officeDay();
 }
 
 export function getTodayAttendance(attendance: Attendance[], staffId: string): Attendance | undefined {
-  const today = getTodayDateString();
-  return attendance.find(a => a.staffId === staffId && a.date === today);
+  return currentAttendance(attendance,staffId);
 }
 
 export function isPunchedIn(attendance: Attendance[], staffId: string): boolean {
   const entry = getTodayAttendance(attendance, staffId);
-  return !!entry && entry.status === 'Present' && !entry.checkOutTime;
+  return !!entry && entry.status !== 'Absent' && !!entry.checkInTime && !entry.checkOutTime;
 }
 
 export function isPunchedOut(attendance: Attendance[], staffId: string): boolean {
