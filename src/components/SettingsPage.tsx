@@ -1,3 +1,4 @@
+import { resolvePending } from '../lib/cloudflareD1';
 import React, { useState, useEffect } from 'react';
 import { 
   User as UserIcon, Settings, Lock, Shield, Eye, EyeOff, 
@@ -163,12 +164,16 @@ export default function SettingsPage({
     }
   };
 
-  const handleResolveConflict = (op: SyncOperation, resolution: 'local' | 'cloud' | 'merge') => {
-    const queue = getQueue().filter(o => o.id !== op.id);
-    saveQueue(queue);
-    setSyncQueue(queue);
-    setConflictOp(null);
-    alert(`Conflict resolved using ${resolution} state override.`);
+  const handleResolveConflict = async (op: SyncOperation, resolution: 'local' | 'cloud' | 'merge') => {
+    try {
+      await resolvePending(op, resolution);
+      setConflictOp(null);
+      alert(`Conflict resolved using ${resolution} state override.`);
+    } catch (error) {
+      console.error('Resolution incomplete', error);
+    } finally {
+      setSyncQueue(getQueue());
+    }
   };
 
   const handleSimulateConflict = (op: SyncOperation) => {

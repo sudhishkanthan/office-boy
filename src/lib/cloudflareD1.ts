@@ -146,13 +146,15 @@ export const executeD1Query = async (sql: string, params: any[] = []): Promise<a
     throw new Error(`Cloudflare D1 Error: ${body.errors[0].message || JSON.stringify(body.errors)}`);
   }
 
+  if (body.success === false || body.result?.[0]?.success === false) throw new Error('D1 rejected query');
   // Parse result rows from Cloudflare D1 format
   if (Array.isArray(body.result) && body.result.length > 0) {
-    return body.result[0].results || [];
-  } else if (body.results) {
+    if (Array.isArray(body.result[0].results)) return body.result[0].results;
+    throw new Error('Invalid D1 result');
+  } else if (Array.isArray(body.results)) {
     return body.results;
   }
-  return [];
+  throw new Error('Missing D1 result');
 };
 
 export interface SyncOperation {
@@ -163,6 +165,9 @@ export interface SyncOperation {
   data?: any;
   companyId?: string | null;
   timestamp: number;
+  retryCount?: number;
+  retryAt?: number;
+  failures?: { at: number; reason: string }[];
 }
 
 export type SyncStatus = 'online' | 'offline' | 'syncing' | 'error';
@@ -170,41 +175,31 @@ type SyncListener = (status: SyncStatus, pendingCount: number) => void;
 
 let currentSyncStatus: SyncStatus = 'online';
 const syncListeners: Set<SyncListener> = new Set();
-let isFlushing = false;
+const queueKey = 'office-boy-sync-queue';
+let revision = 0;
+export const syncRevision = () => revision;
 
 export const getQueue = (): SyncOperation[] => {
-  try {
-    const raw = localStorage.getItem('office-boy-sync-queue');
-    if (!raw) return [];
-    const parsed: SyncOperation[] = JSON.parse(raw);
-    // Sanitize any poisoned legacy items that exceed 400KB JSON payload
-    const sanitized = parsed.filter(item => {
-      try {
-        const itemStr = JSON.stringify(item);
-        if (itemStr.length > 400000) {
-          console.warn(`[Sync Manager] Dropping legacy oversized queue item (${Math.round(itemStr.length / 1024)}KB) for ${item.collection}/${item.docId}`);
-          return false;
-        }
-        return true;
-      } catch (e) {
-        return false;
-      }
-    });
-    if (sanitized.length !== parsed.length) {
-      localStorage.setItem('office-boy-sync-queue', JSON.stringify(sanitized));
-    }
-    return sanitized;
-  } catch (e) {
-    return [];
-  }
+  const queue = JSON.parse(localStorage.getItem(queueKey) ?? '[]');
+  if (!Array.isArray(queue) || queue.some(op => !op?.id || !op.docId || !op.collection ||
+    !['upsert', 'delete'].includes(op.type)) || new Set(queue.map(op => op.id)).size !== queue.length) throw new Error('Invalid sync queue; original retained');
+  return queue;
 };
 
 export const saveQueue = (queue: SyncOperation[]) => {
   try {
-    localStorage.setItem('office-boy-sync-queue', JSON.stringify(queue));
-  } catch (e) {
-    console.error("Failed to save sync queue", e);
+    localStorage.setItem(queueKey, JSON.stringify(queue));
+    revision++;
+  } catch (error) {
+    updateStatus('error');
+    throw error;
   }
+};
+
+// Keep network waits outside the short read-modify-write lock.
+const locked = async <T>(name: string, work: () => T | Promise<T>): Promise<T> => {
+  if (globalThis.navigator?.locks) return navigator.locks.request(name, work) as Promise<T>;
+  return work();
 };
 
 const isAppOnline = (): boolean => {
@@ -261,104 +256,94 @@ const executeSaveOnD1 = async (collection: string, docId: string, data: any, com
       company_id = excluded.company_id,
       data = excluded.data,
       updated_at = excluded.updated_at
+    WHERE updated_at IS NULL OR updated_at <= excluded.updated_at
+    RETURNING id
   `;
 
-  await executeD1Query(sql, [docId, collection, finalCompanyId || null, jsonString, updatedAt]);
+  const rows = await executeD1Query(sql, [docId, collection, finalCompanyId || null, jsonString, updatedAt]);
+  if (!rows.some(row => row.id === docId)) throw new Error('Version conflict');
 };
 
-const executeDeleteOnD1 = async (collection: string, docId: string) => {
-  const sql = `DELETE FROM office_boy_data WHERE collection = ? AND id = ?`;
-  await executeD1Query(sql, [collection, docId]);
+const executeDeleteOnD1 = async (collection: string, docId: string, timestamp: number) => {
+  const rows = await executeD1Query(
+    'DELETE FROM office_boy_data WHERE collection = ? AND id = ? AND (updated_at IS NULL OR updated_at <= ?) RETURNING id',
+    [collection, docId, new Date(timestamp).toISOString()]);
+  if (!rows.length && await fetchDoc(collection, docId)) throw new Error('Version conflict');
 };
 
-export const flushSyncQueue = async () => {
-  if (isFlushing) return;
-  if (!isD1Initialized()) {
-    updateStatus('offline');
-    return;
-  }
+let activeFlush: Promise<void> | undefined;
+let requested = false;
+let forceRetry = false;
 
-  if (!isAppOnline()) {
-    updateStatus('offline');
-    return;
-  }
-
-  const queue = getQueue();
-  if (queue.length === 0) {
-    updateStatus('online');
-    return;
-  }
-
-  isFlushing = true;
-  updateStatus('syncing');
-
-  try {
-    while (queue.length > 0) {
-      const op = queue[0];
+const drain = async () => {
+  while (requested) {
+    requested = false;
+    const force = forceRetry;
+    forceRetry = false;
+    if (!isD1Initialized() || !isAppOnline()) return updateStatus('offline');
+    updateStatus('syncing');
+    for (const op of getQueue()) {
+      if (!force && (op.retryAt ?? 0) > Date.now()) continue;
+      if (!getQueue().some(item => item.id === op.id)) continue;
+      let failure: string | undefined;
       try {
         if (op.type === 'upsert') {
           await executeSaveOnD1(op.collection, op.docId, op.data, op.companyId, op.timestamp);
-        } else if (op.type === 'delete') {
-          await executeDeleteOnD1(op.collection, op.docId);
-        }
-        queue.shift();
-        saveQueue(queue);
-        notifyListeners();
-      } catch (err: any) {
-        console.warn(`[Sync Manager] Error during Cloudflare D1 sync for ${op.collection}/${op.docId}:`, err);
-        const errMsg = (err?.message || String(err)).toLowerCase();
-        const isFatalPayload = errMsg.includes('413') || errMsg.includes('too large') || errMsg.includes('entity too large') || errMsg.includes('limit') || errMsg.includes('syntax');
-        const retries = ((op as any).retryCount || 0) + 1;
-        (op as any).retryCount = retries;
-
-        if (isFatalPayload || retries >= 3) {
-          console.error(`[Sync Manager] Discarding operation ${op.collection}/${op.docId} due to fatal error or max retries:`, err);
-          queue.shift();
-          saveQueue(queue);
-          notifyListeners();
-          continue;
         } else {
-          saveQueue(queue);
-          updateStatus('offline');
-          break;
+          await executeDeleteOnD1(op.collection, op.docId, op.timestamp);
         }
+      } catch (error) {
+        const message = String(error);
+        failure = message.includes('Version conflict') ? 'conflict' :
+          message.includes('413') ? 'payload too large' : 'write failed';
       }
+      await locked(queueKey, () => {
+        const live = getQueue();
+        const index = live.findIndex(item => item.id === op.id);
+        if (index < 0) return; // A newer edit has replaced this operation.
+        if (failure) {
+          const item = live[index];
+          item.retryCount = (item.retryCount ?? 0) + 1;
+          item.retryAt = Date.now() + Math.min(900000, 15000 * 2 ** (item.retryCount - 1));
+          item.failures = [...(item.failures ?? []), { at: Date.now(), reason: failure }].slice(-10);
+        } else {
+          rememberCloudId(op);
+          live.splice(index, 1);
+        }
+        saveQueue(live);
+        notifyListeners();
+      });
     }
-
-    if (queue.length === 0) {
-      updateStatus('online');
-    }
-  } finally {
-    isFlushing = false;
+    updateStatus(getQueue().length ? 'error' : 'online');
   }
 };
 
-const addToQueue = (op: SyncOperation) => {
-  const queue = getQueue();
-  const existingIdx = queue.findIndex(item => item.collection === op.collection && item.docId === op.docId);
-
-  if (existingIdx !== -1) {
-    if (op.type === 'delete') {
-      queue[existingIdx] = op;
-    } else {
-      queue[existingIdx] = {
-        ...queue[existingIdx],
-        data: op.data,
-        timestamp: op.timestamp
-      };
-    }
-  } else {
-    queue.push(op);
+export const flushSyncQueue = (force = true): Promise<void> => {
+  requested = true;
+  forceRetry ||= force;
+  if (!activeFlush) {
+    activeFlush = locked(queueKey + '-sender', drain).finally(() => {
+      activeFlush = undefined;
+      if (requested) return flushSyncQueue(false);
+    });
   }
+  return activeFlush;
+};
 
+const addToQueue = (op: SyncOperation) => locked(queueKey, () => {
+  const queue = getQueue();
+  const index = queue.findIndex(item => item.collection === op.collection && item.docId === op.docId);
+  if (index < 0) queue.push(op);
+  else {
+    op.companyId ??= queue[index].companyId;
+    queue[index] = op;
+  }
   saveQueue(queue);
   notifyListeners();
-};
+});
 
 export const triggerFlush = () => {
-  flushSyncQueue().catch(err => {
-    console.error("[Sync Manager] Unhandled D1 flush error:", err);
-  });
+  flushSyncQueue(false).catch(error => console.error('D1 sync failed', error));
 };
 
 export const saveDoc = async (collection: string, docId: string, data: any, companyId?: string) => {
@@ -372,20 +357,21 @@ export const saveDoc = async (collection: string, docId: string, data: any, comp
     timestamp: Date.now()
   };
 
-  addToQueue(op);
+  await addToQueue(op);
   triggerFlush();
 };
 
-export const deleteDoc = async (collection: string, docId: string) => {
+export const deleteDoc = async (collection: string, docId: string, companyId?: string) => {
   const op: SyncOperation = {
     id: `op-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
     type: 'delete',
+    companyId,
     collection,
     docId,
     timestamp: Date.now()
   };
 
-  addToQueue(op);
+  await addToQueue(op);
   triggerFlush();
 };
 
@@ -431,12 +417,16 @@ export const mergeAndSaveDoc = async (collection: string, docId: string, partial
     }
   }
 
-  const merged = { ...current, ...partialData };
+  const pending = getQueue().find(op => op.collection === collection && op.docId === docId);
+  const merged = { ...current, ...pending?.data, ...partialData };
   await saveDoc(collection, docId, merged, companyId);
 };
 
 // Global network listener
 if (typeof window !== 'undefined') {
+  window.addEventListener('storage', event => {
+    if (event.key === queueKey) { revision++; notifyListeners(); }
+  });
   window.addEventListener('online', () => {
     console.log("[Sync Manager] Network online. Flushing D1 queue...");
     triggerFlush();
@@ -448,4 +438,70 @@ if (typeof window !== 'undefined') {
       triggerFlush();
     }
   }, 15000);
+}
+
+const snapshotKey = (company: string, collection: string) =>
+  'office-boy-seen:' + JSON.stringify([company, collection]);
+
+// Keep an acknowledged ID until the next full snapshot, even if it was
+// created and deleted between polls. Legacy local-only IDs remain untouched.
+function rememberCloudId(op: SyncOperation) {
+  if (!op.companyId) return;
+  const key = snapshotKey(op.companyId, op.collection);
+  const ids: string[] = JSON.parse(localStorage.getItem(key) ?? '[]');
+  if (!ids.includes(op.docId)) localStorage.setItem(key, JSON.stringify([...ids, op.docId]));
+}
+
+// Track only previously observed cloud IDs. A missing ID is not evidence
+// of deletion for legacy records that have never been uploaded.
+export function prepareSnapshot(company: string, collection: string, remote: any[]) {
+  const key = snapshotKey(company, collection);
+  const seen = new Set<string>(JSON.parse(localStorage.getItem(key) ?? '[]'));
+  const rows = new Map<string, any>();
+  for (const record of remote) {
+    if (!record?.id) throw new Error('Incomplete collection response');
+    rows.set(record.id, record);
+  }
+  const known = new Set(rows.keys());
+  const pending = getQueue().filter(op => op.collection === collection &&
+    (!op.companyId || op.companyId === company));
+  const deleted = new Set<string>();
+  for (const op of pending) {
+    if (op.type === 'delete') {
+      deleted.add(op.docId);
+      rows.delete(op.docId);
+    } else if (op.companyId || rows.has(op.docId) || seen.has(op.docId)) {
+      rows.set(op.docId, op.data);
+    }
+  }
+  localStorage.setItem(key, JSON.stringify([...known]));
+  return <T extends { id: string }>(local: T[] = []): T[] => [
+    ...rows.values(),
+    ...local.filter(item => !rows.has(item.id) && !seen.has(item.id) && !deleted.has(item.id))
+  ];
+}
+
+export async function requireSynced() {
+  await flushSyncQueue();
+  if (getQueue().length) throw new Error('Pending changes remain. Check sync status and retry.');
+}
+
+export async function resolvePending(op: SyncOperation, choice: 'local' | 'cloud' | 'merge') {
+  const remote = choice === 'merge' ? await fetchDoc(op.collection, op.docId) : null;
+  await locked(queueKey, () => {
+    const queue = getQueue();
+    const index = queue.findIndex(item => item.id === op.id);
+    if (index < 0) throw new Error('Operation changed. Refresh before resolving.');
+    if (choice === 'cloud') {
+      rememberCloudId(op);
+      queue.splice(index, 1);
+    }
+    else {
+      const data = choice === 'merge' && op.type === 'upsert' ? { ...remote, ...op.data } : op.data;
+      queue[index] = { ...op, id: crypto.randomUUID(), data, timestamp: Date.now(), retryAt: 0 };
+    }
+    saveQueue(queue);
+    notifyListeners();
+  });
+  if (choice !== 'cloud') await requireSynced();
 }

@@ -39,10 +39,9 @@ import {
   supabase,
   addSyncListener,
   setSupabaseAuthHeaders,
-  flushSyncQueue,
   SyncStatus
 } from './lib/supabase';
-import { saveD1Config } from './lib/cloudflareD1';
+import { prepareSnapshot, requireSynced, syncRevision, saveD1Config } from './lib/cloudflareD1';
 import { generateDummyTestingData, DEMO_COMPANIES } from './mockData';
 import { CommandPalette } from './components/ui/CommandPalette';
 import FirebaseConfigModal from './components/ui/FirebaseConfigModal';
@@ -477,7 +476,7 @@ export default function App() {
     for (const item of currentList) {
       if (!nextList.some(n => n.id === item.id)) {
         try {
-          await deleteDoc(colName, item.id);
+          await deleteDoc(colName, item.id, companyId);
         } catch (e) {
           console.error(`Error deleting ${colName} document from Supabase:`, e);
         }
@@ -1416,67 +1415,44 @@ export default function App() {
     return () => unsubscribe();
   }, [companies, staffList, usedKeys, user, showEnterPinScreen]);
 
-  // Supabase Real-time Snapshots for active company
-  // Cloudflare D1 Synchronization & Data Loading for active company
+  const refreshId = useRef(0);
+  const refreshCompany = async () => {
+    const request = ++refreshId.current;
+    const revision = syncRevision();
+    const collections = ['clients', 'tasks', 'invoices', 'transactions', 'documents', 'workflows', 'staff', 'attendance', 'reports', 'timesheets', 'payroll'];
+    const results = await Promise.all(collections.map(col => fetchDocs(col, activeCompanyId)));
+
+    // An edit or acknowledgement during the read makes this snapshot stale.
+    if (request !== refreshId.current || revision !== syncRevision()) return false;
+    const [clients, tasks, invoices, transactions, documents, workflows, staff,
+      attendance, reports, timesheets, payroll] = results.map((rows, index) =>
+        prepareSnapshot(activeCompanyId, collections[index], rows));
+    setCompanyData(prev => {
+      const old = prev[activeCompanyId];
+      return { ...prev, [activeCompanyId]: {
+        clients: clients(old?.clients), tasks: tasks(old?.tasks), invoices: invoices(old?.invoices),
+        transactions: transactions(old?.transactions), documents: documents(old?.documents),
+        workflows: workflows(old?.workflows)
+      }};
+    });
+    setStaffListState(prev => ensurePermissions(staff(prev)));
+    setAttendanceState(prev => attendance(prev));
+    setReportsState(prev => reports(prev));
+    setTimesheetsState(prev => timesheets(prev));
+    setPayrollState(prev => payroll(prev));
+    return true;
+  };
+
   useEffect(() => {
     if (!activeCompanyId || !user) return;
-
+    let running = false;
+    let disposed = false;
     const loadCompanyData = async () => {
-      setDbLoaded(false);
+      if (running) return;
+      running = true;
       try {
         if (isSupabaseInitialized()) {
-          const collections = ['clients', 'tasks', 'invoices', 'transactions', 'documents', 'workflows', 'staff', 'attendance', 'reports', 'timesheets', 'payroll'];
-          const results = await Promise.all(collections.map(col => fetchDocs(col, activeCompanyId)));
-
-          const clientsList: Client[] = results[0] || [];
-          const tasksList: Task[] = results[1] || [];
-          const invoicesList: Invoice[] = results[2] || [];
-          const transactionsList: Transaction[] = results[3] || [];
-          const documentsList: AppDocument[] = results[4] || [];
-          const workflowsList: Workflow[] = results[5] || [];
-          const staffListLocal: Staff[] = results[6] || [];
-          const attendanceList: Attendance[] = results[7] || [];
-          const reportsList: DailyReport[] = results[8] || [];
-          const timesheetsList: TimesheetEntry[] = results[9] || [];
-          const payrollList: PayrollRecord[] = results[10] || [];
-
-          const mergeById = <T extends { id: string }>(remote: T[], local: T[] = []) => {
-            const remoteIds = new Set(remote.map(r => r.id));
-            const localUnsynced = local.filter(l => !remoteIds.has(l.id));
-            return [...remote, ...localUnsynced];
-          };
-
-          setCompanyData(prev => {
-            const currentCompanyData = prev[activeCompanyId] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [] };
-            return {
-              ...prev,
-              [activeCompanyId]: {
-                clients: mergeById(clientsList, currentCompanyData.clients),
-                tasks: mergeById(tasksList, currentCompanyData.tasks),
-                invoices: mergeById(invoicesList, currentCompanyData.invoices),
-                transactions: mergeById(transactionsList, currentCompanyData.transactions),
-                documents: mergeById(documentsList, currentCompanyData.documents),
-                workflows: mergeById(workflowsList, currentCompanyData.workflows || [])
-              }
-            };
-          });
-
-          if (staffListLocal.length > 0) {
-            setStaffListState(prev => ensurePermissions(mergeById(staffListLocal, prev)));
-          }
-          if (attendanceList.length > 0) {
-            setAttendanceState(prev => mergeById(attendanceList, prev));
-          }
-          if (reportsList.length > 0) {
-            setReportsState(prev => mergeById(reportsList, prev));
-          }
-          if (timesheetsList.length > 0) {
-            setTimesheetsState(prev => mergeById(timesheetsList, prev));
-          }
-          if (payrollList.length > 0) {
-            setPayrollState(prev => mergeById(payrollList, prev));
-          }
-
+          if (!await refreshCompany() || disposed) return;
           setRealtimeStatus('connected');
           setDbError(null);
         } else {
@@ -1489,18 +1465,14 @@ export default function App() {
         setRealtimeStatus('error');
         setDbLoaded(true);
       }
+      finally { running = false; }
     };
 
     loadCompanyData();
-
-    // Background sync polling for Cloudflare D1 (every 15 seconds)
-    const pollTimer = setInterval(() => {
-      if (isSupabaseInitialized() && activeCompanyId && user) {
-        loadCompanyData();
-      }
-    }, 15000);
-
+    const pollTimer = setInterval(loadCompanyData, 15000);
     return () => {
+      disposed = true;
+      refreshId.current++;
       clearInterval(pollTimer);
     };
   }, [activeCompanyId, user]);
@@ -1966,46 +1938,9 @@ export default function App() {
     setIsSyncing(true);
     try {
       // 1. Flush any pending offline queue items to Cloudflare D1
-      await flushSyncQueue();
+      await requireSynced();
 
-      // 2. Fetch fresh data for all collections from Cloudflare D1
-      const [
-        clientsList,
-        tasksList,
-        invoicesList,
-        transactionsList,
-        documentsList,
-        staffListLocal,
-        attendanceList,
-        reportsList,
-        timesheetsList
-      ] = await Promise.all([
-        fetchDocs('clients', activeCompanyId),
-        fetchDocs('tasks', activeCompanyId),
-        fetchDocs('invoices', activeCompanyId),
-        fetchDocs('transactions', activeCompanyId),
-        fetchDocs('documents', activeCompanyId),
-        fetchDocs('staff', activeCompanyId),
-        fetchDocs('attendance', activeCompanyId),
-        fetchDocs('reports', activeCompanyId),
-        fetchDocs('timesheets', activeCompanyId)
-      ]);
-
-      setCompanyData(prev => ({
-        ...prev,
-        [activeCompanyId]: {
-          clients: (clientsList || []) as Client[],
-          tasks: (tasksList || []) as Task[],
-          invoices: (invoicesList || []) as Invoice[],
-          transactions: (transactionsList || []) as Transaction[],
-          documents: (documentsList || []) as AppDocument[]
-        }
-      }));
-
-      if (staffListLocal && staffListLocal.length > 0) setStaffListState(ensurePermissions(staffListLocal as Staff[]));
-      if (attendanceList && attendanceList.length > 0) setAttendanceState(attendanceList as Attendance[]);
-      if (reportsList && reportsList.length > 0) setReportsState(reportsList as DailyReport[]);
-      if (timesheetsList && timesheetsList.length > 0) setTimesheetsState(timesheetsList as TimesheetEntry[]);
+      if (!await refreshCompany()) throw new Error('Data changed during refresh. Retry sync.');
 
       alert("Cloudflare D1 Database sync complete. Local pending queue successfully flushed.");
     } catch (err: any) {
@@ -2163,7 +2098,7 @@ export default function App() {
       }
 
       // 7. Flush queue to execute all inserts on Cloudflare D1
-      await flushSyncQueue();
+      await requireSynced();
 
       alert(
         `CLOUDFLARE D1 MIGRATION COMPLETE!\n\n` +
@@ -2275,7 +2210,7 @@ export default function App() {
         for (const r of dummy.reports) await saveDoc('reports', r.id, r, targetCompanyId);
         for (const ts of dummy.timesheets) await saveDoc('timesheets', ts.id, ts, targetCompanyId);
         for (const p of dummy.payroll) await saveDoc('payroll', p.id, p, targetCompanyId);
-        await flushSyncQueue();
+        await requireSynced();
       }
 
       alert("SUCCESS! Complete sample testing & demo data (Clients, Mandates, GST Invoices, Ledger, Documents, Staff, Attendance, Timesheets & Payroll) imported successfully into your active workspace.");
