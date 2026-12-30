@@ -493,8 +493,11 @@ export async function requireSynced() {
   if (getQueue().length) throw new Error('Pending changes remain. Check sync status and retry.');
 }
 
-export async function resolvePending(op: SyncOperation, choice: 'local' | 'cloud' | 'merge') {
-  const remote = choice === 'merge' ? await fetchDoc(op.collection, op.docId, op.companyId) : null;
+export async function resolvePending(op: SyncOperation, choice: 'local' | 'cloud' | 'merge', reviewed?: unknown) {
+  if (reviewed !== undefined && !isD1Initialized()) throw Error('Database disconnected.');
+  const remote = reviewed !== undefined || choice === 'merge' ? await fetchDoc(op.collection, op.docId, op.companyId) : null;
+  if (reviewed !== undefined && JSON.stringify(remote) !== JSON.stringify(reviewed))
+    throw Error('Cloud record changed. Review it again before resolving.');
   await locked(queueKey, () => {
     const queue = getQueue();
     const index = queue.findIndex(item => item.id === op.id);

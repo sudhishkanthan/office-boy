@@ -1,3 +1,4 @@
+import { companyModules } from '../lib/companyModules';
 import { officeDay,addDays,paise,money,invoiceAmounts,splitTax,nextNumber,numberTaken,
   postingDelta,ledgerTotal,invoicePayment,adjustClient,removeInvoices,supplyType } from '../lib/business';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
@@ -11,7 +12,6 @@ import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
   PieChart, Pie, Cell
 } from 'recharts';
-import { mockFirmSettings } from '../mockData';
 import { cn, exportToCSV } from '../lib/utils';
 import { Invoice, Client, UserRole, Transaction, Company } from '../types/task';
 import ConfirmDialog from './ui/ConfirmDialog';
@@ -99,8 +99,9 @@ export default function Billing({
   activeCompanyId
 }: BillingProps) {
   const activeCompany = companies?.find(c => c.id === activeCompanyId);
-  const upiId = activeCompany?.upiId || 'billing@obss.com';
-  const upiName = activeCompany?.upiName || 'OBSS Advisory';
+  const ledgerEnabled = companyModules(activeCompany).ledger;
+  const upiId = activeCompany?.upiId?.trim() || '';
+  const upiName = activeCompany?.upiName || activeCompany?.name || 'Office Boy';
   const hasGstEnabled = activeCompany?.hasGst || false;
 
   // Customizer styling options
@@ -113,16 +114,16 @@ export default function Billing({
     return logoUrl;
   }, [logoUrl]);
   const docBorderColor = activeCompany?.templateBorderColor || '#334155';
-  const signatoryTitle = activeCompany?.signatoryTitle || `For ${activeCompany?.name || 'RMK SRS & ASSOCIATES'}, Authorized Signatory`;
-  const bankNameVal = activeCompany?.bankName || 'HDFC Bank';
-  const bankAccNoVal = activeCompany?.bankAccNo || '50200087654321';
-  const bankIfscVal = activeCompany?.bankIfsc || 'HDFC0000123';
-  const bankBranchVal = activeCompany?.bankBranch || 'Chennai Main';
+  const signatoryTitle = activeCompany?.signatoryTitle || `For ${activeCompany?.name || 'Your firm'}, Authorized Signatory`;
+  const bankNameVal = activeCompany?.bankName?.trim() || '';
+  const bankAccNoVal = activeCompany?.bankAccNo?.trim() || '';
+  const bankIfscVal = activeCompany?.bankIfsc?.trim() || '';
+  const bankBranchVal = activeCompany?.bankBranch?.trim() || '';
   const invoiceTermsVal = activeCompany?.invoiceTerms || 'We declare that this invoice shows the actual price of the services described and that all particulars are true and correct. Full payment is due upon receipt of this invoice.';
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [activeTab, setActiveTab] = useState<'invoices' | 'ledger' | 'clients' | 'analytics' | 'retainers' | 'branches'>(
-    initialView || 'invoices'
+    initialView === 'ledger' && !ledgerEnabled ? 'invoices' : initialView || 'invoices'
   );
   const [searchTerm, setSearchTerm] = useState(filterQuery || '');
   
@@ -131,10 +132,12 @@ export default function Billing({
   const [tempInvoiceNum, setTempInvoiceNum] = useState('');
   
   useEffect(() => {
-    if (initialView) {
+    if (!ledgerEnabled && (!initialView || initialView === 'ledger')) {
+      setActiveTab('invoices');
+    } else if (initialView) {
       setActiveTab(initialView);
     }
-  }, [initialView]);
+  }, [initialView,ledgerEnabled]);
 
   useEffect(() => {
     if (filterQuery !== undefined) {
@@ -544,7 +547,7 @@ export default function Billing({
             <ReceiptText className="w-3.5 h-3.5" />
             Invoices
           </button>
-          <button
+          {ledgerEnabled && <button
             onClick={() => setActiveTab('ledger')}
             className={cn(
               "flex items-center gap-2 px-5 h-10 rounded-md text-xs font-black uppercase tracking-wider transition-all cursor-pointer",
@@ -555,7 +558,7 @@ export default function Billing({
           >
             <Banknote className="w-3.5 h-3.5" />
             Ledger & Cash Flow
-          </button>
+          </button>}
           <button
             onClick={() => setActiveTab('clients')}
             className={cn(
@@ -611,13 +614,13 @@ export default function Billing({
           color="emerald"
           icon={CheckCircle}
         />
-        <SummaryCard 
+        {ledgerEnabled && <SummaryCard
           label="Net Cash Balance" 
           value={`₹${billingStats.cashInHand.toLocaleString()}`} 
           subText="Combined bank & cash ledger"
           color="indigo"
           icon={Wallet}
-        />
+        />}
         <SummaryCard 
           label="Collection Efficiency" 
           value={`${billingStats.efficiency}%`} 
@@ -776,7 +779,7 @@ export default function Billing({
                                   const client = clients.find(c => String(c.id) === String(invoice.clientId));
                                   const rawPhone = client?.phone?.replace(/[^0-9]/g, '') || '';
                                   const phone = rawPhone ? (rawPhone.length === 10 ? '91' + rawPhone : rawPhone) : '';
-                                  const text = `Hello ${client?.name || 'Valued Client'},\n\nInvoice *#${invoice.invoiceNumber}* for *₹${invoice.amount.toLocaleString()}* has been generated by *${upiName}*.\n\nDue Date: ${invoice.dueDate}\nStatus: ${invoice.status}\n\nPay via UPI: upi://pay?pa=${upiId}&pn=${encodeURIComponent(upiName)}&am=${invoice.amount}&cu=INR\n\nThank you!`;
+                                  const text = `Hello ${client?.name || 'Valued Client'},\n\nInvoice *#${invoice.invoiceNumber}* for *₹${invoice.amount.toLocaleString()}* has been generated by *${upiName}*.\n\nDue Date: ${invoice.dueDate}\nStatus: ${invoice.status}${upiId ? `\n\nPay via UPI: upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(upiName)}&am=${invoice.amount}&cu=INR` : ""}\n\nThank you!`;
                                   window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, '_blank');
                                 }}
                                 className="p-1.5 text-emerald-600 hover:text-white hover:bg-emerald-600 font-bold bg-emerald-50 border border-emerald-200 rounded-md transition-all active:scale-95 cursor-pointer"
@@ -814,7 +817,7 @@ export default function Billing({
       )}
 
       {/* 2. LEDGER TAB (Renders Ledger Sub-Component) */}
-      {activeTab === 'ledger' && (
+      {ledgerEnabled && activeTab === 'ledger' && (
         <Ledger
           transactions={transactions}
           setTransactions={setTransactions}
@@ -1093,7 +1096,7 @@ export default function Billing({
                       type="text"
                       value={newInvoice.clientGst}
                       onChange={(e) => setNewInvoice({ ...newInvoice, clientGst: e.target.value })}
-                      placeholder="e.g. 33AAAAA1111A1Z1"
+                      placeholder="GSTIN"
                       className="w-full p-3 bg-slate-50 border border-slate-200 rounded-md text-xs font-semibold outline-none focus:ring-4 focus:ring-[#215893]/5 focus:border-[#215893] text-slate-900 transition-all font-mono"
                     />
                   </div>
@@ -1277,10 +1280,10 @@ export default function Billing({
                       />
                     ) : null}
                     <h2 className="text-xl font-black text-slate-900 tracking-tight leading-tight">
-                      {activeCompany?.name || 'RMK SRS & ASSOCIATES'}
+                      {activeCompany?.name || 'Your firm'}
                     </h2>
                     <p className="text-[11px] text-slate-600 leading-relaxed whitespace-pre-line">
-                      {activeCompany?.address || 'Corporate Office Address'}
+                      {activeCompany?.address || ''}
                     </p>
                     <div className="flex flex-wrap gap-x-4 text-[11px] font-bold text-slate-800 pt-0.5">
                       {activeCompany?.gstNumber && <span>GSTIN: <strong className="font-mono">{activeCompany.gstNumber}</strong></span>}
@@ -1487,19 +1490,19 @@ export default function Billing({
                         <p><strong className="text-slate-800">UPI ID:</strong> <span className="font-bold font-mono" style={{ color: themeColor }}>{upiId}</span></p>
                       </div>
 
-                      <div 
+                      {upiId && <div
                         className="flex flex-col items-center shrink-0 p-1.5 rounded bg-white"
                         style={{ border: `1px solid ${docBorderColor}` }}
                       >
                         <img 
-                          src={`https://api.qrserver.com/v1/create-qr-code/?size=120x120&data=${encodeURIComponent(`upi://pay?pa=${upiId}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=Invoice_${selectedInvoice.invoiceNumber}`)}`}
+                          src={`https://api.qrserver.com/v1/create-qr-code/?size=120x120&data=${encodeURIComponent(`upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=Invoice_${selectedInvoice.invoiceNumber}`)}`}
                           alt="UPI QR" 
                           className="w-16 h-16 mix-blend-multiply" 
                         />
                         <span className="text-[8px] font-extrabold uppercase text-slate-500 mt-1 tracking-wider">
                           Scan to Pay
                         </span>
-                      </div>
+                      </div>}
                     </div>
                   </div>
 
@@ -1661,7 +1664,7 @@ export default function Billing({
                           if (phone.length === 10) {
                             phone = '91' + phone;
                           }
-                          const textMessage = `Hello ${client?.name || 'Sir/Madam'},\n\nThis is a friendly reminder that Invoice #${selectedInvoice.invoiceNumber} for ₹${selectedInvoice.amount.toLocaleString()} is currently ${selectedInvoice.status}. The due date was ${selectedInvoice.dueDate}.\n\nYou can pay directly using UPI: upi://pay?pa=${upiId}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=${selectedInvoice.invoiceNumber}\n\nThank you!`;
+                          const textMessage = `Hello ${client?.name || 'Sir/Madam'},\n\nThis is a friendly reminder that Invoice #${selectedInvoice.invoiceNumber} for ₹${selectedInvoice.amount.toLocaleString()} is currently ${selectedInvoice.status}. The due date was ${selectedInvoice.dueDate}.${upiId ? `\n\nYou can pay directly using UPI: upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=${selectedInvoice.invoiceNumber}` : ""}\n\nThank you!`;
                           window.open(`https://wa.me/${phone}?text=${encodeURIComponent(textMessage)}`, '_blank');
                         }}
                         className="py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-lg text-[9px] font-bold uppercase tracking-wider text-center cursor-pointer"
@@ -1673,7 +1676,7 @@ export default function Billing({
                           const client = clients.find(c => c.id === selectedInvoice.clientId);
                           const email = client?.email || '';
                           const subject = `Overdue Payment Reminder: Invoice #${selectedInvoice.invoiceNumber}`;
-                          const emailBody = `Dear ${client?.name || 'Client'},\n\nWe hope you are doing well.\n\nThis is a friendly reminder that your Invoice #${selectedInvoice.invoiceNumber} of ₹${selectedInvoice.amount.toLocaleString()} is currently ${selectedInvoice.status}. The due date was ${selectedInvoice.dueDate}.\n\nPlease pay using UPI at your earliest convenience:\n\nUPI Address: ${upiId}\nPayee Name: ${upiName}\nAmount: ₹${selectedInvoice.amount}\nInvoice Ref: ${selectedInvoice.invoiceNumber}\n\nRegards,\n${upiName} Team`;
+                          const emailBody = `Dear ${client?.name || 'Client'},\n\nWe hope you are doing well.\n\nThis is a friendly reminder that your Invoice #${selectedInvoice.invoiceNumber} of ₹${selectedInvoice.amount.toLocaleString()} is currently ${selectedInvoice.status}. The due date was ${selectedInvoice.dueDate}.${upiId ? `\n\nPlease pay using UPI at your earliest convenience:\n\nUPI Address: ${upiId}\nPayee Name: ${upiName}\nAmount: ₹${selectedInvoice.amount}\nInvoice Ref: ${selectedInvoice.invoiceNumber}` : ""}\n\nRegards,\n${upiName} Team`;
                           window.location.href = `mailto:${email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(emailBody)}`;
                         }}
                         className="py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-lg text-[9px] font-bold uppercase tracking-wider text-center cursor-pointer"
@@ -1685,13 +1688,13 @@ export default function Billing({
                 )}
 
                 {/* Dynamic UPI Payment QR Code */}
-                {selectedInvoice.status !== 'Paid' && (
+                {upiId && selectedInvoice.status !== 'Paid' && (
                   <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-3 flex flex-col items-center">
                     <span className="text-[9px] font-bold text-slate-455 uppercase tracking-wider text-left w-full block">Scan & Pay via UPI</span>
                     
                     {/* Generates standard upi://pay link */}
                     {(() => {
-                      const upiUrl = `upi://pay?pa=${upiId}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=${selectedInvoice.invoiceNumber}`;
+                      const upiUrl = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=${selectedInvoice.invoiceNumber}`;
                       const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(upiUrl)}`;
                       return (
                         <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200/60 shadow-inner flex flex-col items-center">
@@ -1704,7 +1707,7 @@ export default function Billing({
                     {/* Copy UPI Payment Link button */}
                     <button
                       onClick={() => {
-                        const upiUrl = `upi://pay?pa=${upiId}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=${selectedInvoice.invoiceNumber}`;
+                        const upiUrl = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=${selectedInvoice.invoiceNumber}`;
                         navigator.clipboard.writeText(upiUrl);
                         alert(`UPI Payment Link copied to clipboard:\n${upiUrl}`);
                       }}
@@ -1810,7 +1813,7 @@ export default function Billing({
                   const client = clients.find(c => String(c.id) === String(selectedInvoice.clientId));
                   const email = client?.email || '';
                   const subject = `Tax Invoice ${selectedInvoice.invoiceNumber}`;
-                  const body = `Dear ${client?.name || 'Client'},\n\nPlease find details for tax invoice ${selectedInvoice.invoiceNumber} for ₹${selectedInvoice.amount.toLocaleString()} for professional consultancy services.\n\nYou can pay directly using UPI at your convenience:\nUPI Address: ${upiId}\nPayee Name: ${upiName}\nAmount: ₹${selectedInvoice.amount}\nReference Invoice: ${selectedInvoice.invoiceNumber}\n\nThank you for your business,\n${mockFirmSettings.name}`;
+                  const body = `Dear ${client?.name || 'Client'},\n\nPlease find details for tax invoice ${selectedInvoice.invoiceNumber} for ₹${selectedInvoice.amount.toLocaleString()} for professional consultancy services.${upiId ? `\n\nYou can pay directly using UPI at your convenience:\nUPI Address: ${upiId}\nPayee Name: ${upiName}\nAmount: ₹${selectedInvoice.amount}\nReference Invoice: ${selectedInvoice.invoiceNumber}` : ""}\n\nThank you for your business,\n${(activeCompany?.name || 'Your firm')}`;
                   window.location.href = `mailto:${email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
                 }}
               >
@@ -1897,8 +1900,8 @@ export default function Billing({
                       onError={(e) => { e.currentTarget.style.display = 'none'; }}
                     />
                   ) : null}
-                  <h2 className="text-xl font-black text-slate-900 tracking-tight leading-tight">{activeCompany?.name || mockFirmSettings.name}</h2>
-                  <p className="text-[11px] text-slate-600 leading-relaxed whitespace-pre-line">{activeCompany?.address || mockFirmSettings.address}</p>
+                  <h2 className="text-xl font-black text-slate-900 tracking-tight leading-tight">{activeCompany?.name || 'Your firm'}</h2>
+                  <p className="text-[11px] text-slate-600 leading-relaxed whitespace-pre-line">{activeCompany?.address || ''}</p>
                   <div className="flex flex-wrap gap-x-4 text-[11px] font-bold text-slate-800 pt-0.5">
                     {activeCompany?.gstNumber && <span>GSTIN: <strong className="font-mono">{activeCompany.gstNumber}</strong></span>}
                     {(activeCompany as any)?.panNumber && <span>PAN: <strong className="font-mono">{(activeCompany as any).panNumber}</strong></span>}
@@ -1993,11 +1996,11 @@ export default function Billing({
                 <div className="grid grid-cols-2 gap-8">
                   <div className="space-y-1">
                     <p className="font-bold text-slate-800">Payment Collection Details</p>
-                    <p className="text-slate-600 font-medium">Bank: {bankNameVal} | A/c Name: {activeCompany?.name || 'RMK SRS & ASSOCIATES'}</p>
+                    <p className="text-slate-600 font-medium">Bank: {bankNameVal} | A/c Name: {activeCompany?.name || 'Your firm'}</p>
                     <p className="text-slate-655 font-mono text-[10px]">A/c No: {bankAccNoVal} | IFSC: {bankIfscVal} | Branch: {bankBranchVal}</p>
                   </div>
                   <div className="text-right flex flex-col items-end justify-end">
-                    <p className="font-bold text-slate-900">For {activeCompany?.name || mockFirmSettings.name}</p>
+                    <p className="font-bold text-slate-900">For {activeCompany?.name || 'Your firm'}</p>
                     <div className="w-36 border-b border-slate-400 mt-6"></div>
                     <p className="text-[9px] text-slate-400 font-bold uppercase tracking-wider mt-1">Authorised Signatory</p>
                   </div>

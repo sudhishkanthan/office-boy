@@ -9,7 +9,7 @@ import { Company } from '../../types/task';
 interface ActivationScreenProps {
   email: string;
   companies: Company[];
-  onActivate: (activationDetails: { companyName: string; keyUsed: string }) => void;
+  onActivate: (activationDetails: { companyName: string }) => void;
   onJoin: (companyId: string) => void;
   onCancel: () => void;
 }
@@ -26,19 +26,8 @@ export default function ActivationScreen({
   // Registration States
   const [companyName, setCompanyName] = useState('');
   const [gstNumber, setGstNumber] = useState('');
-  const [registerStep, setRegisterStep] = useState<1 | 2>(1); // 1: Info, 2: Virtual Payment Checkout
-  const [selectedPlan, setSelectedPlan] = useState<'startup' | 'enterprise'>('startup');
-  const [paymentStatus, setPaymentStatus] = useState<'idle' | 'processing' | 'success'>('idle');
-  const [paymentMessage, setPaymentMessage] = useState('');
   const [error, setError] = useState('');
   
-  // Virtual Currency Wallet
-  const [virtualWalletBalance, setVirtualWalletBalance] = useState(500); // 500 Office Coins (OC)
-  const planCosts = {
-    startup: 100, // 100 OC
-    enterprise: 200 // 200 OC
-  };
-
   // Check for pending invitation matching user's email
   const userEmailLower = email.toLowerCase();
   const pendingInviteCompany = companies.find(c => 
@@ -52,21 +41,11 @@ export default function ActivationScreen({
       setError('Company Name is required.');
       return;
     }
-    // Directly trigger company activation using license status context
-    onActivate({
-      companyName: companyName.trim(),
-      keyUsed: 'UPI-LICENSED-ACTIVE'
-    });
+    onActivate({companyName:companyName.trim()});
   };
 
   const handleJoin = (companyId: string) => {
     onJoin(companyId);
-  };
-
-  const handleSimulateInvite = () => {
-    // For testing ease, join 'my-company' or the first available company workspace
-    const targetId = companies[0]?.id || 'my-company';
-    onJoin(targetId);
   };
 
   return (
@@ -303,21 +282,6 @@ export default function ActivationScreen({
                       If your team has already set up a workspace, make sure the administrator has added your exact Gmail address to their <strong>Team tab</strong> inside the application.
                     </p>
                   </div>
-                </div>
-
-                {/* Simulated invitation tool for developers & testers */}
-                <div className="p-4 border border-dashed border-indigo-200/80 bg-indigo-50/20 rounded-2xl space-y-3">
-                  <span className="text-[9px] font-black uppercase text-indigo-500 tracking-wider">Testing Controls (Simulated Mode):</span>
-                  <p className="text-[11px] text-slate-500 font-medium">
-                    For ease of evaluation, you can override validation to simulate joining the default test workspace.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={handleSimulateInvite}
-                    className="w-full py-3 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 rounded-xl text-[10px] font-bold uppercase tracking-wider transition-all"
-                  >
-                    Force-Join Test Company (Simulate Invite)
-                  </button>
                 </div>
 
                 <div className="flex gap-4">

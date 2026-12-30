@@ -16,6 +16,8 @@ import { fetchLatestIndustryNews, NewsArticle } from '../services/newsService';
 import { IndustryNewsModal } from './ui/IndustryNewsModal';
 
 interface DashboardProps {
+  companyId?: string;
+  newsEnabled?: boolean;
   onNewTaskClick?: () => void;
   onViewTasksClick?: () => void;
   onViewBillingClick?: () => void;
@@ -33,7 +35,8 @@ interface DashboardProps {
   documents?: AppDocument[];
 }
 
-export default function Dashboard({ 
+export default function Dashboard({
+  companyId, newsEnabled = true,
   onNewTaskClick, 
   onViewTasksClick, 
   onViewBillingClick, 
@@ -94,16 +97,13 @@ export default function Dashboard({
   
   // Announcements & News board states
   const [newsIndex, setNewsIndex] = useState(0);
-  const [activeBoardTab, setActiveBoardTab] = useState<'news' | 'announcements'>('news');
+  const [boardTab, setActiveBoardTab] = useState<'news' | 'announcements'>('news');
   const [showAddAnnouncement, setShowAddAnnouncement] = useState(false);
   const [newAnnouncementText, setNewAnnouncementText] = useState('');
   const [announcements, setAnnouncements] = useState<Array<{ id: string; text: string; author: string; date: string }>>(() => {
     try {
-      const saved = localStorage.getItem('obss-announcements');
-      return saved ? JSON.parse(saved) : [
-        { id: 'ann-1', text: 'All statutory audit (MCA/Tax audit) templates for FY 2025-26 have been successfully generated and published under workflows. Make sure to apply UDIN for all finalized audit mandates.', author: 'System Admin', date: officeDay() },
-        { id: 'ann-2', text: 'Weekly client reconciliation review scheduled for Friday at 4 PM in the huddle room.', author: 'Team Lead', date: officeDay() }
-      ];
+      const saved = companyId && localStorage.getItem('obss-announcements:'+companyId);
+      return saved ? JSON.parse(saved) : [];
     } catch (e) {
       return [];
     }
@@ -111,9 +111,10 @@ export default function Dashboard({
 
   const saveAnnouncements = (list: Array<{ id: string; text: string; author: string; date: string }>) => {
     setAnnouncements(list);
-    localStorage.setItem('obss-announcements', JSON.stringify(list));
+    if (companyId) localStorage.setItem('obss-announcements:'+companyId, JSON.stringify(list));
   };
 
+  const activeBoardTab = newsEnabled ? boardTab : 'announcements';
   const [liveNews, setLiveNews] = useState<NewsArticle[]>([]);
   const [isNewsLoading, setIsNewsLoading] = useState<boolean>(false);
   const [showNewsModal, setShowNewsModal] = useState<boolean>(false);
@@ -131,8 +132,9 @@ export default function Dashboard({
   };
 
   useEffect(() => {
-    loadIndustryNews();
-  }, []);
+    if (newsEnabled) loadIndustryNews();
+    else setShowNewsModal(false);
+  }, [newsEnabled]);
 
   // Auto-rotate live industry news every 6 seconds
   useEffect(() => {
@@ -421,7 +423,7 @@ export default function Dashboard({
           {/* Header tabs row */}
           <div className="flex items-center justify-between px-5 py-2.5 bg-slate-50 border-b border-slate-200 shrink-0">
             <div className="flex gap-4">
-              <button
+              {newsEnabled && <button
                 type="button"
                 onClick={() => setActiveBoardTab('news')}
                 className={cn(
@@ -432,7 +434,7 @@ export default function Dashboard({
                 )}
               >
                 Industry News
-              </button>
+              </button>}
               <button
                 type="button"
                 onClick={() => setActiveBoardTab('announcements')}
@@ -823,7 +825,7 @@ export default function Dashboard({
 
       {/* Daily Industry News Hub Modal */}
       <IndustryNewsModal
-        isOpen={showNewsModal}
+        isOpen={newsEnabled && showNewsModal}
         onClose={() => setShowNewsModal(false)}
         articles={liveNews}
         onRefresh={loadIndustryNews}

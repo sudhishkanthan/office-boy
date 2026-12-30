@@ -272,6 +272,7 @@ export interface DashboardStats {
 }
 
 export interface Company {
+  modules?: Partial<Record<'mayoori' | 'news' | 'ledger' | 'payroll', boolean>>;
   id: string;
   name: string;
   gstNumber?: string;

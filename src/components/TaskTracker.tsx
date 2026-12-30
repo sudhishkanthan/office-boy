@@ -1,3 +1,4 @@
+import { assignments } from '../services/taskOperations';
 import { officeDay } from '../lib/business';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
@@ -15,7 +16,7 @@ import { cn, exportToCSV } from '../lib/utils';
 import { getValidGoogleToken } from '../lib/googleDrive';
 import { statusProgress, validateWorkflowTransition } from '../lib/workflow';
 import CustomSelect from './ui/CustomSelect';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, motion } from 'motion/react';
 import WorkflowBuilder from './WorkflowBuilder';
 import ConfirmDialog from './ui/ConfirmDialog';
 
@@ -63,6 +64,8 @@ export default function TaskTracker({
   setWorkflows
 }: TaskTrackerProps) {
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [months, setMonths] = useState(1);
+  const [checklist, setChecklist] = useState('');
   const [showAddModal, setShowAddModal] = useState(false);
   const [confirm, setConfirm] = useState<{ isOpen: boolean, type: 'single' | 'all', id: string }>({ isOpen: false, type: 'single', id: '' });
   const [sortBy, setSortBy] = useState<'dueDate-asc' | 'dueDate-desc' | 'progress-desc' | 'progress-asc' | 'title-asc' | 'type-asc'>('dueDate-asc');
@@ -153,7 +156,14 @@ export default function TaskTracker({
       const validation = validateWorkflowTransition({...task,status:initial.status},task.status,workflows,documents);
       if (!validation.allowed) return alert(validation.unmetConditions.join('\n'));
     }
-    setTasks([task, ...tasks]);
+    if (!currentUser) return;
+    try {
+      const batch = assignments(task, isAdmin ? months : 1, checklist, currentUser);
+      if (batch.length > 1 && !window.confirm('Create '+batch.length+' monthly tasks through '+batch[batch.length-1].dueDate+'?')) return;
+      setTasks([...batch, ...tasks]);
+    } catch (error) { return alert(String(error)); }
+    setMonths(1);
+    setChecklist('');
     setShowAddModal(false);
     setNewTask({
       title: '',
@@ -480,7 +490,7 @@ export default function TaskTracker({
         {/* Add Task Modal */}
         {showAddModal && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm">
-            <div className="bg-white w-full max-w-lg rounded-md shadow-2xl p-8 space-y-6 animate-in zoom-in duration-200">
+            <div className="bg-white w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-md shadow-2xl p-8 space-y-6 animate-in zoom-in duration-200">
               <div className="flex justify-between items-center border-b border-slate-100 pb-4">
                 <h3 className="font-bold text-[#215893] uppercase text-xs tracking-widest">Create New Task Engagement</h3>
                 <button onClick={() => setShowAddModal(false)}><X className="w-5 h-5 text-slate-400" /></button>
@@ -621,6 +631,16 @@ export default function TaskTracker({
                   </div>
                 </div>
               </div>
+              <details className="text-xs text-slate-600 space-y-2">
+                <summary className="cursor-pointer font-bold text-[#215893]">{isAdmin ? 'Repeat and document checklist' : 'Document checklist'}</summary>
+                {isAdmin && <label className="block">Monthly tasks including this one
+                  <input type="number" min={1} max={12} value={months || ''} onChange={e=>setMonths(Number(e.target.value))}
+                    className="ml-2 w-16 p-2 bg-slate-50 border border-slate-200 rounded-md" />
+                </label>}
+                <textarea value={checklist} onChange={e=>setChecklist(e.target.value)} aria-label="Document checklist"
+                  placeholder="One required document per line. Saved as draft client queries."
+                  className="w-full p-3 bg-slate-50 border border-slate-200 rounded-md" />
+              </details>
               <button
                 onClick={handleCreateTask}
                 className="w-full py-3 bg-[#215893] text-white rounded-md font-bold text-xs uppercase tracking-widest hover:bg-[#1a4675] transition-all shadow-xl shadow-blue-100"
@@ -756,7 +776,7 @@ export default function TaskTracker({
                               <CustomSelect
                                 size="sm"
                                 value={task.verificationStatus || 'Pending'}
-                                disabled={currentUser?.role !== 'Admin' && task.verificationCheckerId !== currentUser?.id}
+                                disabled={task.verificationCheckerId !== currentUser?.id}
                                 onChange={(val) => {
                                   const newVerStatus = val as any;
                                   setTasks(tasks.map(t => {
@@ -975,7 +995,7 @@ export default function TaskTracker({
         onClose={() => setConfirm({ ...confirm, isOpen: false })}
         onConfirm={() => confirm.type === 'all' ? handleClearAllTasks() : handleDeleteTask(confirm.id)}
         title={confirm.type === 'all' ? "Clear Task History?" : "Delete Task Record?"}
-        message={confirm.type === 'all' ? "Permanently delete ALL tasks history? This cannot be undone." : "Remove this specific task engagement? This will delete all progress and chat history."}
+        message={confirm.type === 'all' ? "Move all tasks to the Recycle Bin on this device?" : "Move this task to the Recycle Bin on this device?"}
         confirmLabel={confirm.type === 'all' ? "Clear All" : "Delete Task"}
       />
     </div>

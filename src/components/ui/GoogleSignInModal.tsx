@@ -6,7 +6,7 @@ import { verifyAndConsumePairing } from '../../lib/pairingService';
 interface GoogleSignInModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSelectUser: (profile: { email: string; name: string; company?: any }) => void;
+  onSelectUser: (profile: { email: string; name: string; pairedCompanyId?: string; company?: any }) => void;
   existingUsers?: Array<{ email?: string; name: string; role: string }>;
   companies?: Array<{ name: string; ownerEmail?: string; invitedEmails?: string[] }>;
 }
@@ -214,7 +214,7 @@ export default function GoogleSignInModal({
       const userProfile = {
         email: cleanEmail,
         name: result.userName || cleanEmail.split('@')[0],
-        company: result.company
+        pairedCompanyId: result.companyId
       };
       saveAccountToDevice(userProfile);
       onSelectUser(userProfile);

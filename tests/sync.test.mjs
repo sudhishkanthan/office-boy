@@ -95,3 +95,13 @@ test('corrupt storage is not silently cleared', async () => {
   assert.throws(api.getQueue);
   assert.equal(storage.get('office-boy-sync-queue'),'{');
 });
+
+test('cloud edit after review leaves pending operation intact',async()=>{
+  const op={id:'review',collection:'tasks',docId:'review',companyId:'one',type:'upsert',timestamp:1,data:{id:'review'}};
+  api.saveQueue([op]);
+  db.prepare("INSERT INTO office_boy_data VALUES(?, 'tasks', 'one', ?, 'v1')").run('review','{"id":"review","status":"Updated"}');
+  await assert.rejects(api.resolvePending(op,'cloud',{id:'review',status:'Earlier'}),/Cloud record changed/);
+  assert.equal(api.getQueue()[0].id,'review');
+  await api.resolvePending(op,'cloud',{id:'review',status:'Updated'});
+  assert.equal(api.getQueue().length,0);
+});

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { X, Smartphone, Copy, Check, RefreshCw, ShieldCheck, Download, ExternalLink, QrCode } from 'lucide-react';
 import { generatePairingOtp, publishPairingCode } from '../../lib/pairingService';
 
@@ -27,37 +27,44 @@ export default function DesktopPairingModal({
   const [copiedEmail, setCopiedEmail] = useState(false);
   const [currentOtp, setCurrentOtp] = useState('----');
   const [secondsRemaining, setSecondsRemaining] = useState(60);
-  const lastWindowIndex = useRef<number>(-1);
+  const email = (currentUserEmail || '').trim().toLowerCase();
+  const [pairingError,setPairingError] = useState(false);
 
-  const email = (currentUserEmail || 'admin@officeboy.com').trim().toLowerCase();
-
-  // Periodic refresh loop every second
   useEffect(() => {
     if (!isOpen) return;
-
-    const updateOtp = () => {
-      const { otp, secondsRemaining: sec } = generatePairingOtp(email);
-      setCurrentOtp(otp);
-      setSecondsRemaining(sec);
-
-      const nowWindow = Math.floor(Date.now() / 60000);
-      if (nowWindow !== lastWindowIndex.current) {
-        lastWindowIndex.current = nowWindow;
-        publishPairingCode(email, otp, {
-          companyId: activeCompanyId,
-          companyName: activeCompanyName,
-          company: activeCompany,
-          userName: currentUserName,
-          userRole: currentUserRole
-        }).catch(err => console.warn('Pairing publish warning:', err));
+    let disposed=false, busy=false, until=0;
+    const updateOtp=async()=>{
+      if (disposed || busy) return;
+      if (Date.now()<until) {
+        setSecondsRemaining(Math.ceil((until-Date.now())/1000));
+        return;
       }
+      busy=true;
+      setCurrentOtp('----');
+      setSecondsRemaining(0);
+      const otp=generatePairingOtp();
+      const start=Date.now();
+      try {
+        const ready=await publishPairingCode(email,otp,{
+          companyId:activeCompanyId,companyName:activeCompanyName,userName:currentUserName
+        });
+        if(disposed) return;
+        if(!ready) throw Error('Pairing unavailable');
+        until=start+60000;
+        setPairingError(false);
+        if(Date.now()<until) {
+          setCurrentOtp(otp);
+          setSecondsRemaining(Math.ceil((until-Date.now())/1000));
+        }
+      } catch {
+        if (!disposed) setPairingError(true);
+        until=Date.now()+15000;
+      } finally {busy=false;}
     };
-
-    updateOtp();
-    const interval = setInterval(updateOtp, 1000);
-
-    return () => clearInterval(interval);
-  }, [isOpen, email, activeCompanyId, activeCompanyName, activeCompany, currentUserName, currentUserRole]);
+    void updateOtp();
+    const timer=setInterval(updateOtp,1000);
+    return ()=>{disposed=true;clearInterval(timer);};
+  },[isOpen,email,activeCompanyId,activeCompanyName,currentUserName]);
 
   if (!isOpen) return null;
 
@@ -93,7 +100,7 @@ export default function DesktopPairingModal({
               <h3 className="font-extrabold text-base tracking-tight flex items-center gap-2">
                 <span>Pair Mobile Runner App</span>
                 <span className="text-[10px] bg-[#ffd133] text-slate-900 px-2 py-0.5 rounded-full font-black uppercase tracking-wider">
-                  Live OTP
+                  {pairingError ? 'Reconnect to pair' : 'Live OTP'}
                 </span>
               </h3>
               <p className="text-white/70 text-xs font-medium mt-0.5">
@@ -200,6 +207,7 @@ export default function DesktopPairingModal({
 
                 <button
                   type="button"
+                  disabled={currentOtp==='----'}
                   onClick={handleCopyOtp}
                   className="px-3.5 py-2.5 bg-[#215893] hover:bg-[#1a4675] text-white rounded-xl text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 shadow-sm transition-all active:scale-95 cursor-pointer"
                 >

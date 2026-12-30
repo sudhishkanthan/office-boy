@@ -320,7 +320,7 @@ export default function FirebaseConfigModal({ isOpen, onClose, currentConfig, on
                 }}
                 className="w-full py-3 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-2xl text-xs font-black uppercase tracking-wider shadow-sm transition-all cursor-pointer flex items-center justify-center gap-2"
               >
-                <span>🚀 Migrate Local Disk / Supabase Data to Cloudflare D1</span>
+                <span>🚀 Migrate Local Disk Data to Cloudflare D1</span>
               </button>
             </div>
           )}

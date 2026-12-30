@@ -1,3 +1,4 @@
+import { companyModules } from '../lib/companyModules';
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
@@ -109,7 +110,8 @@ export default function DocumentDesigner({
   const activeCompany = companies.find(c => c.id === activeCompanyId) || companies[0];
 
   // Studio Mode: Invoice Template vs Payslip Template
-  const [designerMode, setDesignerMode] = useState<'invoice' | 'payslip'>(initialMode);
+  const payrollEnabled = companyModules(activeCompany).payroll;
+  const [designerMode, setDesignerMode] = useState<'invoice' | 'payslip'>(payrollEnabled ? initialMode : 'invoice');
   // View layout: 'split' (side by side), 'preview' (preview only), 'editor' (form only)
   const [viewMode, setViewMode] = useState<'split' | 'preview' | 'editor'>('split');
   // Active settings section in editor
@@ -131,14 +133,14 @@ export default function DocumentDesigner({
   // ─────────────────────────────────────────────────────────────────────────────
   // 1. COMPANY & LETTERHEAD TEMPLATE CONFIGURATION
   // ─────────────────────────────────────────────────────────────────────────────
-  const [firmName, setFirmName] = useState(activeCompany?.name || 'RMK SRS & ASSOCIATES');
+  const [firmName, setFirmName] = useState(activeCompany?.name || 'Your firm');
   const [firmAddress, setFirmAddress] = useState(
-    activeCompany?.address || 'No. 14, First Floor, Anna Salai, Mount Road, Chennai - 600002'
+    activeCompany?.address || ''
   );
-  const [firmGstin, setFirmGstin] = useState(activeCompany?.gstNumber || '33AAAAA0000A1Z5');
-  const [firmPan, setFirmPan] = useState((activeCompany as any)?.panNumber || 'AAAAA0000A');
-  const [firmPhone, setFirmPhone] = useState(activeCompany?.phone || '+91 98400 12345');
-  const [firmEmail, setFirmEmail] = useState((activeCompany as any)?.email || 'accounts@rmksrs.com');
+  const [firmGstin, setFirmGstin] = useState(activeCompany?.gstNumber || '');
+  const [firmPan, setFirmPan] = useState((activeCompany as any)?.panNumber || '');
+  const [firmPhone, setFirmPhone] = useState(activeCompany?.phone || '');
+  const [firmEmail, setFirmEmail] = useState((activeCompany as any)?.email || '');
 
   // Custom Company Logo: strictly NO fallback to app './logo.png'
   const [firmLogoUrl, setFirmLogoUrl] = useState<string>(() => {
@@ -151,7 +153,7 @@ export default function DocumentDesigner({
   const [firmLogoHeight, setFirmLogoHeight] = useState<number>(activeCompany?.templateLogoHeight || 42);
   const [firmThemeColor, setFirmThemeColor] = useState(activeCompany?.themeColor || '#215893');
   const [firmSignatoryTitle, setFirmSignatoryTitle] = useState(
-    activeCompany?.signatoryTitle || `For ${activeCompany?.name || 'RMK SRS & ASSOCIATES'}, Authorized Signatory`
+    activeCompany?.signatoryTitle || `For ${activeCompany?.name || 'Your firm'}, Authorized Signatory`
   );
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -194,11 +196,11 @@ export default function DocumentDesigner({
   // ─────────────────────────────────────────────────────────────────────────────
   // 4. DEFAULT BANK & TERMS TEMPLATE
   // ─────────────────────────────────────────────────────────────────────────────
-  const [bankName, setBankName] = useState(activeCompany?.bankName || 'HDFC Bank');
-  const [bankAccountNo, setBankAccountNo] = useState(activeCompany?.bankAccNo || '50200087654321');
-  const [bankIfsc, setBankIfsc] = useState(activeCompany?.bankIfsc || 'HDFC0001234');
-  const [bankBranch, setBankBranch] = useState(activeCompany?.bankBranch || 'Mount Road, Chennai');
-  const [upiId, setUpiId] = useState(activeCompany?.upiId || 'rmksrs@hdfcbank');
+  const [bankName, setBankName] = useState(activeCompany?.bankName || '');
+  const [bankAccountNo, setBankAccountNo] = useState(activeCompany?.bankAccNo || '');
+  const [bankIfsc, setBankIfsc] = useState(activeCompany?.bankIfsc || '');
+  const [bankBranch, setBankBranch] = useState(activeCompany?.bankBranch || '');
+  const [upiId, setUpiId] = useState(activeCompany?.upiId || '');
   const [invPaymentTerms, setInvPaymentTerms] = useState(
     activeCompany?.invoiceTerms || 'Payment due within 15 days of invoice date. Interest @ 18% p.a. applicable for delayed payments.'
   );
@@ -323,11 +325,11 @@ export default function DocumentDesigner({
       date: new Date().toISOString().split('T')[0],
       dueDate: new Date(Date.now() + 15 * 86400000).toISOString().split('T')[0],
       poRef: 'PO-ACME-8841',
-      clientName: 'Acme Enterprises Pvt Ltd',
-      clientAddress: 'Suite 402, Trade Tower, Anna Salai, Chennai - 600002',
-      clientGstin: '33AAACA1234A1Z1',
-      clientPan: 'AAACA1234A',
-      clientPhone: '+91 98765 43210',
+      clientName: 'Sample client',
+      clientAddress: 'Sample address',
+      clientGstin: 'Sample GSTIN',
+      clientPan: 'Sample PAN',
+      clientPhone: '',
       placeOfSupply: '33 - Tamil Nadu',
       items,
       totalTaxable,
@@ -341,15 +343,15 @@ export default function DocumentDesigner({
     return {
       slipNo: 'PAY-2026-09-001',
       payPeriod: 'September 2026',
-      empName: 'Priya Sharma',
+      empName: 'Sample employee',
       empCode: 'EMP-014',
       designation: 'Senior Audit Associate',
       department: 'Direct Tax & Statutory Audit',
       doj: '2023-06-15',
-      pan: 'ABCPS1234E',
-      uan: '100987654321',
-      bankName: 'HDFC Bank',
-      bankAccNo: '50100234567890',
+      pan: 'Sample PAN',
+      uan: 'Sample',
+      bankName: 'Sample bank',
+      bankAccNo: 'Sample',
       paidDays: 30,
       workingDays: 30,
       lopDays: 0,
@@ -489,7 +491,7 @@ export default function DocumentDesigner({
             <Receipt className="w-3.5 h-3.5" />
             <span>Invoice Template</span>
           </button>
-          <button
+          {payrollEnabled && <button
             onClick={() => setDesignerMode('payslip')}
             className={cn(
               "flex items-center gap-2 px-4 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all cursor-pointer",
@@ -500,7 +502,7 @@ export default function DocumentDesigner({
           >
             <Wallet className="w-3.5 h-3.5" />
             <span>Payslip Template</span>
-          </button>
+          </button>}
         </div>
 
         {/* Right: Layout Toggle & Primary Actions */}
@@ -1494,7 +1496,7 @@ export default function DocumentDesigner({
                           <p><strong className="text-slate-800">UPI ID:</strong> <span className="font-bold font-mono" style={{ color: firmThemeColor }}>{upiId}</span></p>
                         </div>
 
-                        {showUpiQr && (
+                        {upiId && showUpiQr && (
                           <div
                             className="flex flex-col items-center shrink-0 p-1.5 rounded bg-white"
                             style={{ border: `1px solid ${documentBorderColor}` }}

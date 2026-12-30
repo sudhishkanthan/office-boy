@@ -1,3 +1,4 @@
+import { companyModules } from '../lib/companyModules';
 import { markAttendance, startAttendance, closeAttendance, payrollAmounts, officeDay, addDays } from '../lib/business';
 import React, { useState, useMemo, useEffect } from 'react';
 import { 
@@ -11,7 +12,7 @@ import { cn, exportToCSV } from '../lib/utils';
 import { getTodayAttendance, getTodayDateString, isPunchedIn, isPunchedOut } from '../lib/workdesk';
 import { DailyReport, Staff, Task, Attendance, User, AppDocument, Client, TimesheetEntry, Company, PayrollRecord, Transaction, StaffPermissions } from '../types/task';
 import ConfirmDialog from './ui/ConfirmDialog';
-import { isSupabaseInitialized, fetchDocs } from '../lib/supabase';
+import { isD1Initialized, fetchDocs } from '../lib/cloudflareD1';
 import { useExcelTableFilter, ExcelTableHeader } from '../hooks/useExcelTableFilter';
 
 interface TeamProps {
@@ -63,6 +64,7 @@ export default function Team({
 }: TeamProps) {
   const activeCompany = companies?.find(c => c.id === activeCompanyId);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const payrollEnabled = companyModules(activeCompany).payroll;
   const isAdmin = userRole === 'Admin';
 
   // Custom Roles & Permissions State
@@ -144,6 +146,12 @@ export default function Team({
   };
 
   useEffect(() => {
+    if (!payrollEnabled) {
+      setAdminTab(previous=>previous==='payroll'?'roster':previous);
+      setStaffTab(previous=>previous==='payroll'?'dashboard':previous);
+      setViewingPayslip(null);
+      if (forceTab==='payroll') return;
+    }
     if (forceTab) {
       if (isAdmin) {
         if (['timesheets', 'payroll', 'attendance', 'roster'].includes(forceTab)) {
@@ -157,7 +165,7 @@ export default function Team({
         }
       }
     }
-  }, [forceTab, isAdmin]);
+  }, [forceTab, isAdmin, payrollEnabled]);
   const today = getTodayDateString();
   const todayEntry = getTodayAttendance(attendance, currentUser.id);
   const punchedIn = isPunchedIn(attendance, currentUser.id);
@@ -203,7 +211,7 @@ export default function Team({
         .filter(s => s.email?.toLowerCase().includes(val) || s.name.toLowerCase().includes(val))
         .map(s => ({ name: s.name, email: s.email || s.username, photoURL: s.photoURL }));
 
-      if (isSupabaseInitialized()) {
+      if (isD1Initialized()) {
         try {
           const staffRows = await fetchDocs("staff");
           const fbMatches: any[] = [];
@@ -303,6 +311,7 @@ export default function Team({
   // Compute stats for Admin/Staff payroll calculations
   const draftKey = (id: string) => JSON.stringify([activeCompanyId,selectedYear,selectedMonth,id]);
   const payrollRecords = useMemo(() => {
+    if (!payrollEnabled) return [];
     const targetPrefix = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
 
     return staffList.filter(s => !s.isArchived).map(staff => {
@@ -326,7 +335,7 @@ export default function Team({
         companyId: activeCompanyId || staff.companyId || ''
       };
     });
-  }, [staffList, attendance, payroll, selectedMonth, selectedYear, payrollBonuses, payrollAdjustments, activeCompanyId]);
+  }, [staffList, attendance, payroll, selectedMonth, selectedYear, payrollBonuses, payrollAdjustments, activeCompanyId, payrollEnabled]);
 
   // Filter staff list based on search term
   const filteredStaffList = useMemo(() => {
@@ -477,7 +486,7 @@ export default function Team({
       return;
     }
 
-    if (isSupabaseInitialized()) {
+    if (isD1Initialized()) {
       try {
         const staffRows = await fetchDocs('staff');
         const hasActiveStaff = staffRows.some((s: any) => s.email?.toLowerCase() === email && !s.isArchived);
@@ -724,6 +733,7 @@ export default function Team({
 
   // Process payroll payment & create general ledger debit transaction
   const handleProcessPayroll = (record: typeof payrollRecords[0]) => {
+    if (!payrollEnabled) return;
     if (payroll.some(p => p.status === 'Paid' && p.staffId === record.staffId &&
         p.month === record.month && p.year === record.year)) return;
     const payId = record.id.startsWith('calc-')
@@ -1442,7 +1452,7 @@ export default function Team({
                     <Calendar className="w-3.5 h-3.5" />
                     Attendance
                   </button>
-                  <button
+                  {payrollEnabled && <button
                     onClick={() => setAdminTab('payroll')}
                     className={cn(
                       "flex items-center gap-2 px-5 h-10 rounded-md text-xs font-black uppercase tracking-wider transition-all cursor-pointer",
@@ -1453,7 +1463,7 @@ export default function Team({
                   >
                     <Landmark className="w-3.5 h-3.5" />
                     Payroll
-                  </button>
+                  </button>}
                 </>
               ) : (
                 <>
@@ -1493,7 +1503,7 @@ export default function Team({
                     <CalendarDays className="w-3.5 h-3.5" />
                     Attendance
                   </button>
-                  <button
+                  {payrollEnabled && <button
                     onClick={() => setStaffTab('payroll')}
                     className={cn(
                       "flex items-center gap-2 px-5 h-10 rounded-md text-xs font-black uppercase tracking-wider transition-all cursor-pointer",
@@ -1504,7 +1514,7 @@ export default function Team({
                   >
                     <Landmark className="w-3.5 h-3.5" />
                     Payslips
-                  </button>
+                  </button>}
                 </>
               )}
             </div>
@@ -2084,7 +2094,7 @@ export default function Team({
           )}
 
           {/* TAB 4: Payroll Manager */}
-          {adminTab === 'payroll' && (
+          {payrollEnabled && adminTab === 'payroll' && (
             <div className="space-y-6">
               
               {/* Selector & Statistics Panel */}
@@ -2646,7 +2656,7 @@ export default function Team({
           )}
 
           {/* STAFF TAB 4: Payslips & Salary */}
-          {staffTab === 'payroll' && (
+          {payrollEnabled && staffTab === 'payroll' && (
             <div className="space-y-6">
               
               <div className="bg-white rounded-md border border-slate-200 p-6 flex flex-col md:flex-row md:items-center justify-between gap-6 shadow-sm">
@@ -2723,7 +2733,7 @@ export default function Team({
       )}
 
       {/* -------------------- PAYSLIP PRINT-FRIENDLY RECEIPT MODAL -------------------- */}
-      {viewingPayslip && (
+      {payrollEnabled && viewingPayslip && (
         <div className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm">
           <div className="absolute inset-0" onClick={() => setViewingPayslip(null)} />
           
@@ -3322,7 +3332,7 @@ export default function Team({
       )}
 
       {/* PAYSLIP PRINT MODAL */}
-      {viewingPayslip && (
+      {payrollEnabled && viewingPayslip && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
           <div className="bg-white w-full max-w-2xl rounded-2xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col animate-in zoom-in duration-200 text-slate-800 font-sans">
             <div className="p-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">

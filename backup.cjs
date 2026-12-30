@@ -7,7 +7,7 @@ const name = 'office-boy-data.json';
 const format = 'office-boy-backup-v1';
 const limits = {hourly:48,daily:14,weekly:8,safety:10};
 const fields = ['staffList','attendance','reports','timesheets','payroll'];
-const tables = ['clients','tasks','transactions','invoices','documents','workflows'];
+const tables = ['clients','tasks','transactions','invoices','documents','workflows','removedTasks'];
 const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function validate(data) {
@@ -22,6 +22,8 @@ function validate(data) {
   for (const [id,workspace] of Object.entries(data.companyData)) {
     if (!id || !object(workspace) || !tables.some(key=>key in workspace)) throw Error('Invalid company data');
     for (const key of tables) if (key in workspace) list(workspace[key],key);
+    if (workspace.removedTasks?.some(row=>typeof row.removedAt!=='string' || !Number.isFinite(Date.parse(row.removedAt)) ||
+        (row.companyId && row.companyId!==id))) throw Error('Invalid recycled task');
   }
   if (data.deadlines !== undefined) {
     if (!object(data.deadlines)) throw Error('Invalid deadline map');

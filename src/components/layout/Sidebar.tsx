@@ -6,7 +6,7 @@ import {
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { User as UserType } from '../../types/task';
-import { SyncStatus } from '../../lib/supabase';
+import { SyncStatus } from '../../lib/cloudflareD1';
 
 interface SidebarProps {
   activeTab: string;
