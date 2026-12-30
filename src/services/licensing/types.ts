@@ -37,6 +37,7 @@ export interface PaymentRequest {
 }
 
 export interface UserSubscriptionInfo {
+  validUntil?: number; // Runtime check deadline, never read as authority from Firestore
   uid: string;
   email: string;
   name: string;

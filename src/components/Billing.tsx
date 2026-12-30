@@ -1,3 +1,6 @@
+import { companyModules } from '../lib/companyModules';
+import { officeDay,addDays,paise,money,invoiceAmounts,splitTax,nextNumber,numberTaken,
+  postingDelta,ledgerTotal,invoicePayment,adjustClient,removeInvoices,supplyType } from '../lib/business';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { 
   CreditCard, Download, FileCheck, 
@@ -9,7 +12,6 @@ import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
   PieChart, Pie, Cell
 } from 'recharts';
-import { mockFirmSettings } from '../mockData';
 import { cn, exportToCSV } from '../lib/utils';
 import { Invoice, Client, UserRole, Transaction, Company } from '../types/task';
 import ConfirmDialog from './ui/ConfirmDialog';
@@ -54,8 +56,8 @@ const convertNumberToWords = (amount: number): string => {
       return str.trim();
     };
 
-  let num = Math.floor(amount);
-  if (num === 0) return "Rupees Zero Only";
+  let num = Math.floor(paise(amount)/100);
+  const fraction = paise(amount)%100;
 
   let words = "";
 
@@ -79,7 +81,7 @@ const convertNumberToWords = (amount: number): string => {
     words += handle_hundreds(num);
   }
 
-  return "Rupees " + words.trim() + " Only";
+  return "Rupees " + (words.trim() || "Zero") + (fraction ? " and " + handle_hundreds(fraction) + " Paise" : "") + " Only";
 };
 
 export default function Billing({ 
@@ -97,8 +99,9 @@ export default function Billing({
   activeCompanyId
 }: BillingProps) {
   const activeCompany = companies?.find(c => c.id === activeCompanyId);
-  const upiId = activeCompany?.upiId || 'billing@obss.com';
-  const upiName = activeCompany?.upiName || 'OBSS Advisory';
+  const ledgerEnabled = companyModules(activeCompany).ledger;
+  const upiId = activeCompany?.upiId?.trim() || '';
+  const upiName = activeCompany?.upiName || activeCompany?.name || 'Office Boy';
   const hasGstEnabled = activeCompany?.hasGst || false;
 
   // Customizer styling options
@@ -111,16 +114,16 @@ export default function Billing({
     return logoUrl;
   }, [logoUrl]);
   const docBorderColor = activeCompany?.templateBorderColor || '#334155';
-  const signatoryTitle = activeCompany?.signatoryTitle || `For ${activeCompany?.name || 'RMK SRS & ASSOCIATES'}, Authorized Signatory`;
-  const bankNameVal = activeCompany?.bankName || 'HDFC Bank';
-  const bankAccNoVal = activeCompany?.bankAccNo || '50200087654321';
-  const bankIfscVal = activeCompany?.bankIfsc || 'HDFC0000123';
-  const bankBranchVal = activeCompany?.bankBranch || 'Chennai Main';
+  const signatoryTitle = activeCompany?.signatoryTitle || `For ${activeCompany?.name || 'Your firm'}, Authorized Signatory`;
+  const bankNameVal = activeCompany?.bankName?.trim() || '';
+  const bankAccNoVal = activeCompany?.bankAccNo?.trim() || '';
+  const bankIfscVal = activeCompany?.bankIfsc?.trim() || '';
+  const bankBranchVal = activeCompany?.bankBranch?.trim() || '';
   const invoiceTermsVal = activeCompany?.invoiceTerms || 'We declare that this invoice shows the actual price of the services described and that all particulars are true and correct. Full payment is due upon receipt of this invoice.';
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [activeTab, setActiveTab] = useState<'invoices' | 'ledger' | 'clients' | 'analytics' | 'retainers' | 'branches'>(
-    initialView || 'invoices'
+    initialView === 'ledger' && !ledgerEnabled ? 'invoices' : initialView || 'invoices'
   );
   const [searchTerm, setSearchTerm] = useState(filterQuery || '');
   
@@ -129,10 +132,12 @@ export default function Billing({
   const [tempInvoiceNum, setTempInvoiceNum] = useState('');
   
   useEffect(() => {
-    if (initialView) {
+    if (!ledgerEnabled && (!initialView || initialView === 'ledger')) {
+      setActiveTab('invoices');
+    } else if (initialView) {
       setActiveTab(initialView);
     }
-  }, [initialView]);
+  }, [initialView,ledgerEnabled]);
 
   useEffect(() => {
     if (filterQuery !== undefined) {
@@ -161,13 +166,13 @@ export default function Billing({
       return;
     }
     // Check duplicate
-    const isDuplicate = invoices.some(inv => inv.id !== selectedInvoice.id && inv.invoiceNumber.toLowerCase() === cleanNum.toLowerCase());
+    const isDuplicate = numberTaken(invoices,cleanNum,selectedInvoice.id);
     if (isDuplicate) {
       alert(`The invoice number "${cleanNum}" is already in use by another invoice.`);
       return;
     }
 
-    const oldNum = selectedInvoice.invoiceNumber;
+
 
     // Update Invoices list
     setInvoices(prev => prev.map(inv => {
@@ -183,11 +188,8 @@ export default function Billing({
     // Update double-entry ledger references
     if (setTransactions && transactions) {
       setTransactions(prev => prev.map(tx => {
-        let desc = tx.description;
-        if (desc.includes(oldNum)) {
-          desc = desc.replaceAll(oldNum, cleanNum);
-        }
-        return { ...tx, description: desc };
+        return invoicePayment(tx,selectedInvoice)
+          ? {...tx,invoiceId:selectedInvoice.id,description:'Payment received for Invoice '+cleanNum} : tx;
       }));
     }
 
@@ -225,14 +227,12 @@ export default function Billing({
 
   // ── Unified Financial Stats Calculations ──────────────────────────────────────
   const billingStats = useMemo(() => {
-    const totalBilled = clients.reduce((acc, curr) => acc + (curr.totalBilled || 0), 0);
-    const totalCollected = clients.reduce((acc, curr) => acc + (curr.totalPaid || 0), 0);
-    const totalOutstanding = clients.reduce((acc, curr) => acc + (curr.balance || 0), 0);
+    const totalBilled = clients.reduce((acc, curr) => acc + paise(curr.totalBilled || 0), 0)/100;
+    const totalCollected = clients.reduce((acc, curr) => acc + paise(curr.totalPaid || 0), 0)/100;
+    const totalOutstanding = clients.reduce((acc, curr) => acc + paise(curr.balance || 0), 0)/100;
 
     // Cash flow metrics from Ledger
-    const totalReceived = transactions.filter(t => t.type === 'Credit').reduce((acc, curr) => acc + curr.amount, 0);
-    const totalSpent = transactions.filter(t => t.type === 'Debit').reduce((acc, curr) => acc + curr.amount, 0);
-    const cashInHand = totalReceived - totalSpent;
+    const cashInHand = ledgerTotal(transactions);
 
     // Liquidity score: collection efficiency
     const collectionEfficiency = totalBilled > 0 ? Math.round((totalCollected / totalBilled) * 100) : 100;
@@ -374,17 +374,13 @@ export default function Billing({
     else if (terms === 'Net 45') days = 45;
     else if (terms === 'Net 60') days = 60;
     
-    const dateObj = dateStr ? new Date(dateStr) : new Date();
-    if (days > 0) {
-      dateObj.setDate(dateObj.getDate() + days);
-    }
-    return dateObj.toISOString().split('T')[0];
+    return addDays(dateStr || officeDay(),days);
   };
 
   useEffect(() => {
     if (showAddInvoiceModal) {
-      const defaultNumber = `INV-${String(invoices.length + 1).padStart(6, '0')}`;
-      const defaultDate = new Date().toISOString().split('T')[0];
+      const defaultNumber = nextNumber(invoices);
+      const defaultDate = officeDay();
       setNewInvoice({
         clientId: '',
         invoiceNumber: defaultNumber,
@@ -402,42 +398,47 @@ export default function Billing({
   const handleCreateInvoice = () => {
     if (!newInvoice.clientId) return;
     const client = clients.find(c => c.id === newInvoice.clientId);
-    const base = newInvoice.items.reduce((sum, item) => sum + item.amount, 0);
+    if (!client) return;
+    const invoiceNumber = newInvoice.invoiceNumber.trim() || nextNumber(invoices);
+    if (numberTaken(invoices,invoiceNumber)) return alert('Invoice number already in use.');
+    if (newInvoice.items.some(item => !Number.isFinite(item.amount) || item.amount<0))
+      return alert('Enter valid non-negative amounts.');
+    const {base,gst,total} = invoiceAmounts(newInvoice.items,hasGstEnabled);
+    if (base <= 0) return alert('Enter a positive invoice amount.');
     const gstRate = hasGstEnabled ? 18 : 0;
-    const gst = hasGstEnabled ? Math.round(base * 0.18) : 0;
-    const total = base + gst;
+    if (newInvoice.dueDate && newInvoice.date && newInvoice.dueDate < newInvoice.date)
+      return alert('Due date cannot precede the invoice date.');
 
     const inv: Invoice = {
-      id: `inv-${Date.now()}`,
-      invoiceNumber: newInvoice.invoiceNumber || `INV-${String(invoices.length + 1).padStart(6, '0')}`,
+      id: 'inv-'+crypto.randomUUID(),
+      invoiceNumber,
       clientId: newInvoice.clientId,
       baseAmount: base,
       gstAmount: gst,
       gstRate: gstRate,
       amount: total,
       status: newInvoice.status,
-      date: newInvoice.date || new Date().toISOString().split('T')[0],
-      dueDate: newInvoice.dueDate || new Date().toISOString().split('T')[0],
+      postedToClient: newInvoice.status !== 'Draft',
+      date: newInvoice.date || officeDay(),
+      dueDate: newInvoice.dueDate || officeDay(),
       terms: newInvoice.terms,
       clientAddress: newInvoice.clientAddress || 'Address on file',
       clientGst: newInvoice.clientGst || client?.gstNumber || '',
       items: newInvoice.items.map(item => ({ 
         description: item.description, 
-        amount: item.amount,
+        amount: money(item.amount),
         qty: item.qty,
-        rate: item.rate,
+        rate: money(item.rate),
         unit: item.unit
       }))
     };
 
     setInvoices([inv, ...invoices]);
 
-    // Update client balance (billed total increases, paid total stays same if draft/sent, increases if paid)
+    // Drafts are posted only when issued.
     setClients(prev => prev.map(c => {
       if (c.id === inv.clientId) {
-        const billed = (c.totalBilled || 0) + inv.amount;
-        const paid = inv.status === 'Paid' ? (c.totalPaid || 0) + inv.amount : (c.totalPaid || 0);
-        return { ...c, totalBilled: billed, totalPaid: paid, balance: billed - paid };
+        return adjustClient(c,inv.postedToClient ? inv.amount : 0,inv.status==='Paid' ? inv.amount : 0);
       }
       return c;
     }));
@@ -445,7 +446,8 @@ export default function Billing({
     // If invoice is created as Paid, auto-record a credit transaction in the ledger
     if (inv.status === 'Paid') {
       const tx: Transaction = {
-        id: `tx-auto-${Date.now()}`,
+        id: 'tx-auto-'+inv.id,
+        invoiceId: inv.id,
         date: inv.date,
         clientId: inv.clientId,
         type: 'Credit',
@@ -454,7 +456,7 @@ export default function Billing({
         description: `Payment received for Invoice ${inv.invoiceNumber}`,
         paymentMode: 'Bank'
       };
-      setTransactions(prev => [tx, ...prev]);
+      setTransactions(prev => [tx,...prev.filter(row=>!invoicePayment(row,inv))]);
     }
 
     setShowAddInvoiceModal(false);
@@ -478,23 +480,17 @@ export default function Billing({
     const oldStatus = inv.status;
     if (oldStatus === newStatus) return;
 
-    setInvoices(prev => prev.map(i => i.id === invoiceId ? { ...i, status: newStatus } : i));
-
-    // Handle balance syncing when invoice transitions to/from Paid
+    const delta = postingDelta(inv,newStatus);
+    setInvoices(prev => prev.map(i => i.id === invoiceId
+      ? {...i,status:newStatus,postedToClient:newStatus !== 'Draft'} : i));
+    setClients(prev => prev.map(c => c.id === inv.clientId
+      ? adjustClient(c,delta.billed,delta.paid) : c));
     if (newStatus === 'Paid') {
-      setClients(prev => prev.map(c => {
-        if (c.id === inv.clientId) {
-          const billed = c.totalBilled || 0;
-          const paid = (c.totalPaid || 0) + inv.amount;
-          return { ...c, totalPaid: paid, balance: billed - paid };
-        }
-        return c;
-      }));
-
       // Auto transaction entry in ledger
       const tx: Transaction = {
-        id: `tx-auto-${Date.now()}`,
-        date: new Date().toISOString().split('T')[0],
+        id: 'tx-auto-'+inv.id,
+        invoiceId: inv.id,
+        date: officeDay(),
         clientId: inv.clientId,
         type: 'Credit',
         category: 'Service Fee',
@@ -502,49 +498,25 @@ export default function Billing({
         description: `Payment received for Invoice ${inv.invoiceNumber}`,
         paymentMode: 'Bank'
       };
-      setTransactions(prev => [tx, ...prev]);
+      setTransactions(prev => [tx,...prev.filter(row=>!invoicePayment(row,inv))]);
     } else if (oldStatus === 'Paid') {
-      setClients(prev => prev.map(c => {
-        if (c.id === inv.clientId) {
-          const billed = c.totalBilled || 0;
-          const paid = Math.max(0, (c.totalPaid || 0) - inv.amount);
-          return { ...c, totalPaid: paid, balance: billed - paid };
-        }
-        return c;
-      }));
       // Remove the auto-generated transaction
-      setTransactions(prev => prev.filter(t => t.description !== `Payment received for Invoice ${inv.invoiceNumber}`));
+      setTransactions(prev => prev.filter(t => !invoicePayment(t,inv)));
     }
   }, [invoices, setInvoices, setClients, setTransactions]);
 
   const handleDeleteInvoice = (id: string) => {
     const invToDelete = invoices.find(i => i.id === id);
     if (invToDelete) {
-      setClients(prev => prev.map(c => {
-        if (c.id === invToDelete.clientId) {
-          const billed = Math.max(0, (c.totalBilled || 0) - invToDelete.amount);
-          const paid = invToDelete.status === 'Paid' ? Math.max(0, (c.totalPaid || 0) - invToDelete.amount) : (c.totalPaid || 0);
-          return { ...c, totalBilled: billed, totalPaid: paid, balance: billed - paid };
-        }
-        return c;
-      }));
-      if (invToDelete.status === 'Paid') {
-        setTransactions(prev => prev.filter(t => t.description !== `Payment received for Invoice ${invToDelete.invoiceNumber}`));
-      }
+      setClients(prev => removeInvoices(prev,[invToDelete]));
+      setTransactions(prev => prev.filter(t => !invoicePayment(t,invToDelete)));
     }
     setInvoices(invoices.filter(i => i.id !== id));
   };
 
   const handleClearAllInvoices = () => {
-    // Revert client billing numbers representing invoices
-    setClients(prev => prev.map(c => ({
-      ...c,
-      totalBilled: 0,
-      totalPaid: 0,
-      balance: 0
-    })));
-    // Remove auto-generated payments from transactions ledger
-    setTransactions(prev => prev.filter(t => !t.description.startsWith('Payment received for Invoice')));
+    setClients(prev => removeInvoices(prev,invoices));
+    setTransactions(prev => prev.filter(t => !invoices.some(inv=>invoicePayment(t,inv))));
     setInvoices([]);
   };
 
@@ -575,7 +547,7 @@ export default function Billing({
             <ReceiptText className="w-3.5 h-3.5" />
             Invoices
           </button>
-          <button
+          {ledgerEnabled && <button
             onClick={() => setActiveTab('ledger')}
             className={cn(
               "flex items-center gap-2 px-5 h-10 rounded-md text-xs font-black uppercase tracking-wider transition-all cursor-pointer",
@@ -586,7 +558,7 @@ export default function Billing({
           >
             <Banknote className="w-3.5 h-3.5" />
             Ledger & Cash Flow
-          </button>
+          </button>}
           <button
             onClick={() => setActiveTab('clients')}
             className={cn(
@@ -642,13 +614,13 @@ export default function Billing({
           color="emerald"
           icon={CheckCircle}
         />
-        <SummaryCard 
+        {ledgerEnabled && <SummaryCard
           label="Net Cash Balance" 
           value={`₹${billingStats.cashInHand.toLocaleString()}`} 
           subText="Combined bank & cash ledger"
           color="indigo"
           icon={Wallet}
-        />
+        />}
         <SummaryCard 
           label="Collection Efficiency" 
           value={`${billingStats.efficiency}%`} 
@@ -807,7 +779,7 @@ export default function Billing({
                                   const client = clients.find(c => String(c.id) === String(invoice.clientId));
                                   const rawPhone = client?.phone?.replace(/[^0-9]/g, '') || '';
                                   const phone = rawPhone ? (rawPhone.length === 10 ? '91' + rawPhone : rawPhone) : '';
-                                  const text = `Hello ${client?.name || 'Valued Client'},\n\nInvoice *#${invoice.invoiceNumber}* for *₹${invoice.amount.toLocaleString()}* has been generated by *${upiName}*.\n\nDue Date: ${invoice.dueDate}\nStatus: ${invoice.status}\n\nPay via UPI: upi://pay?pa=${upiId}&pn=${encodeURIComponent(upiName)}&am=${invoice.amount}&cu=INR\n\nThank you!`;
+                                  const text = `Hello ${client?.name || 'Valued Client'},\n\nInvoice *#${invoice.invoiceNumber}* for *₹${invoice.amount.toLocaleString()}* has been generated by *${upiName}*.\n\nDue Date: ${invoice.dueDate}\nStatus: ${invoice.status}${upiId ? `\n\nPay via UPI: upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(upiName)}&am=${invoice.amount}&cu=INR` : ""}\n\nThank you!`;
                                   window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, '_blank');
                                 }}
                                 className="p-1.5 text-emerald-600 hover:text-white hover:bg-emerald-600 font-bold bg-emerald-50 border border-emerald-200 rounded-md transition-all active:scale-95 cursor-pointer"
@@ -845,7 +817,7 @@ export default function Billing({
       )}
 
       {/* 2. LEDGER TAB (Renders Ledger Sub-Component) */}
-      {activeTab === 'ledger' && (
+      {ledgerEnabled && activeTab === 'ledger' && (
         <Ledger
           transactions={transactions}
           setTransactions={setTransactions}
@@ -1124,7 +1096,7 @@ export default function Billing({
                       type="text"
                       value={newInvoice.clientGst}
                       onChange={(e) => setNewInvoice({ ...newInvoice, clientGst: e.target.value })}
-                      placeholder="e.g. 33AAAAA1111A1Z1"
+                      placeholder="GSTIN"
                       className="w-full p-3 bg-slate-50 border border-slate-200 rounded-md text-xs font-semibold outline-none focus:ring-4 focus:ring-[#215893]/5 focus:border-[#215893] text-slate-900 transition-all font-mono"
                     />
                   </div>
@@ -1228,9 +1200,7 @@ export default function Billing({
 
               {/* Autocomputed GST Details */}
               {(() => {
-                const baseAmount = newInvoice.items.reduce((sum, item) => sum + item.amount, 0);
-                const gstAmount = hasGstEnabled ? Math.round(baseAmount * 0.18) : 0;
-                const totalAmount = baseAmount + gstAmount;
+                const {base:baseAmount,gst:gstAmount,total:totalAmount} = invoiceAmounts(newInvoice.items,hasGstEnabled);
                 return (
                   <div className="bg-slate-50 p-4 rounded-md border border-slate-100 space-y-2">
                      <div className="flex justify-between text-[10px] font-bold text-slate-400 uppercase tracking-widest">
@@ -1310,10 +1280,10 @@ export default function Billing({
                       />
                     ) : null}
                     <h2 className="text-xl font-black text-slate-900 tracking-tight leading-tight">
-                      {activeCompany?.name || 'RMK SRS & ASSOCIATES'}
+                      {activeCompany?.name || 'Your firm'}
                     </h2>
                     <p className="text-[11px] text-slate-600 leading-relaxed whitespace-pre-line">
-                      {activeCompany?.address || 'Corporate Office Address'}
+                      {activeCompany?.address || ''}
                     </p>
                     <div className="flex flex-wrap gap-x-4 text-[11px] font-bold text-slate-800 pt-0.5">
                       {activeCompany?.gstNumber && <span>GSTIN: <strong className="font-mono">{activeCompany.gstNumber}</strong></span>}
@@ -1412,7 +1382,7 @@ export default function Billing({
                       >
                         <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Dispatch & Compliance Details:</span>
                         <div className="space-y-1 text-[11px]">
-                          <p><span className="text-slate-500">Place of Supply:</span> <strong>{clientGstStr && !clientGstStr.startsWith("33") ? "Inter-State Supply" : "33 - Tamil Nadu"}</strong></p>
+                          <p><span className="text-slate-500">Place of Supply:</span> <strong>{supplyType(activeCompany?.gstNumber,clientGstStr).interstate ? "Inter-State Supply" : supplyType(activeCompany?.gstNumber,clientGstStr).localLabel}</strong></p>
                           <p><span className="text-slate-500">Reverse Charge:</span> <strong>No</strong></p>
                           <p><span className="text-slate-500">Terms of Payment:</span> <span className="font-semibold text-slate-800">{selectedInvoice.terms || invoiceTermsVal}</span></p>
                         </div>
@@ -1520,19 +1490,19 @@ export default function Billing({
                         <p><strong className="text-slate-800">UPI ID:</strong> <span className="font-bold font-mono" style={{ color: themeColor }}>{upiId}</span></p>
                       </div>
 
-                      <div 
+                      {upiId && <div
                         className="flex flex-col items-center shrink-0 p-1.5 rounded bg-white"
                         style={{ border: `1px solid ${docBorderColor}` }}
                       >
                         <img 
-                          src={`https://api.qrserver.com/v1/create-qr-code/?size=120x120&data=${encodeURIComponent(`upi://pay?pa=${upiId}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=Invoice_${selectedInvoice.invoiceNumber}`)}`}
+                          src={`https://api.qrserver.com/v1/create-qr-code/?size=120x120&data=${encodeURIComponent(`upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=Invoice_${selectedInvoice.invoiceNumber}`)}`}
                           alt="UPI QR" 
                           className="w-16 h-16 mix-blend-multiply" 
                         />
                         <span className="text-[8px] font-extrabold uppercase text-slate-500 mt-1 tracking-wider">
                           Scan to Pay
                         </span>
-                      </div>
+                      </div>}
                     </div>
                   </div>
 
@@ -1552,7 +1522,7 @@ export default function Billing({
                         {selectedInvoice.gstAmount > 0 && (() => {
                           const invoiceClient = clients.find(c => String(c.id) === String(selectedInvoice.clientId));
                           const clientGstStr = selectedInvoice.clientGst || invoiceClient?.gstNumber || "";
-                          const isInterstate = clientGstStr && !clientGstStr.startsWith("33");
+                          const isInterstate = supplyType(activeCompany?.gstNumber,clientGstStr).interstate;
                           
                           if (isInterstate) {
                             return (
@@ -1564,19 +1534,19 @@ export default function Billing({
                               </tr>
                             );
                           } else {
-                            const splitGst = Math.round(selectedInvoice.gstAmount / 2 * 100) / 100;
+                            const [cgst,sgst] = splitTax(selectedInvoice.gstAmount);
                             return (
                               <>
                                 <tr style={{ borderBottom: `1px solid ${docBorderColor}` }}>
                                   <td className="py-1.5 px-3 text-slate-600 font-semibold">CGST (9%):</td>
                                   <td className="py-1.5 px-3 text-right font-mono font-semibold text-slate-700">
-                                    ₹{splitGst.toFixed(2)}
+                                    ₹{cgst.toFixed(2)}
                                   </td>
                                 </tr>
                                 <tr style={{ borderBottom: `1px solid ${docBorderColor}` }}>
                                   <td className="py-1.5 px-3 text-slate-600 font-semibold">SGST (9%):</td>
                                   <td className="py-1.5 px-3 text-right font-mono font-semibold text-slate-700">
-                                    ₹{splitGst.toFixed(2)}
+                                    ₹{sgst.toFixed(2)}
                                   </td>
                                 </tr>
                               </>
@@ -1666,36 +1636,8 @@ export default function Billing({
                   {selectedInvoice.status !== 'Paid' ? (
                     <button
                       onClick={() => {
-                        // 1. Mark invoice as Paid
-                        const updatedInvoices = invoices.map(inv => 
-                          inv.id === selectedInvoice.id ? { ...inv, status: 'Paid' as const } : inv
-                        );
-                        setInvoices(updatedInvoices);
-                        setSelectedInvoice({ ...selectedInvoice, status: 'Paid' });
-
-                        // 2. Add credit transaction to double-entry ledger
-                        const newTx: Transaction = {
-                          id: `tx-billing-${Date.now()}`,
-                          date: new Date().toISOString().split('T')[0],
-                          description: `Payment Receipt - Invoice #${selectedInvoice.invoiceNumber}`,
-                          amount: selectedInvoice.amount,
-                          type: 'Credit',
-                          category: 'Service Fee',
-                          paymentMode: 'Bank',
-                          clientId: selectedInvoice.clientId
-                        };
-                        setTransactions([newTx, ...transactions]);
-
-                        // 3. Update client total paid/balance
-                        setClients(prev => prev.map(c => {
-                          if (c.id === selectedInvoice.clientId) {
-                            const paid = (c.totalPaid || 0) + selectedInvoice.amount;
-                            const billed = c.totalBilled || 0;
-                            return { ...c, totalPaid: paid, balance: billed - paid };
-                          }
-                          return c;
-                        }));
-
+                        handleUpdateInvoiceStatus(selectedInvoice.id,'Paid');
+                        setSelectedInvoice({...selectedInvoice,status:'Paid',postedToClient:true});
                         alert(`Invoice #${selectedInvoice.invoiceNumber} paid successfully. Logged Credit transaction of ₹${selectedInvoice.amount.toLocaleString()} into Bank Cash Ledger.`);
                       }}
                       className="w-full py-2 bg-emerald-600 hover:bg-emerald-550 text-white rounded-lg text-[9px] font-black uppercase tracking-wider shadow-sm flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"
@@ -1722,7 +1664,7 @@ export default function Billing({
                           if (phone.length === 10) {
                             phone = '91' + phone;
                           }
-                          const textMessage = `Hello ${client?.name || 'Sir/Madam'},\n\nThis is a friendly reminder that Invoice #${selectedInvoice.invoiceNumber} for ₹${selectedInvoice.amount.toLocaleString()} is currently ${selectedInvoice.status}. The due date was ${selectedInvoice.dueDate}.\n\nYou can pay directly using UPI: upi://pay?pa=${upiId}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=${selectedInvoice.invoiceNumber}\n\nThank you!`;
+                          const textMessage = `Hello ${client?.name || 'Sir/Madam'},\n\nThis is a friendly reminder that Invoice #${selectedInvoice.invoiceNumber} for ₹${selectedInvoice.amount.toLocaleString()} is currently ${selectedInvoice.status}. The due date was ${selectedInvoice.dueDate}.${upiId ? `\n\nYou can pay directly using UPI: upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=${selectedInvoice.invoiceNumber}` : ""}\n\nThank you!`;
                           window.open(`https://wa.me/${phone}?text=${encodeURIComponent(textMessage)}`, '_blank');
                         }}
                         className="py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-lg text-[9px] font-bold uppercase tracking-wider text-center cursor-pointer"
@@ -1734,7 +1676,7 @@ export default function Billing({
                           const client = clients.find(c => c.id === selectedInvoice.clientId);
                           const email = client?.email || '';
                           const subject = `Overdue Payment Reminder: Invoice #${selectedInvoice.invoiceNumber}`;
-                          const emailBody = `Dear ${client?.name || 'Client'},\n\nWe hope you are doing well.\n\nThis is a friendly reminder that your Invoice #${selectedInvoice.invoiceNumber} of ₹${selectedInvoice.amount.toLocaleString()} is currently ${selectedInvoice.status}. The due date was ${selectedInvoice.dueDate}.\n\nPlease pay using UPI at your earliest convenience:\n\nUPI Address: ${upiId}\nPayee Name: ${upiName}\nAmount: ₹${selectedInvoice.amount}\nInvoice Ref: ${selectedInvoice.invoiceNumber}\n\nRegards,\n${upiName} Team`;
+                          const emailBody = `Dear ${client?.name || 'Client'},\n\nWe hope you are doing well.\n\nThis is a friendly reminder that your Invoice #${selectedInvoice.invoiceNumber} of ₹${selectedInvoice.amount.toLocaleString()} is currently ${selectedInvoice.status}. The due date was ${selectedInvoice.dueDate}.${upiId ? `\n\nPlease pay using UPI at your earliest convenience:\n\nUPI Address: ${upiId}\nPayee Name: ${upiName}\nAmount: ₹${selectedInvoice.amount}\nInvoice Ref: ${selectedInvoice.invoiceNumber}` : ""}\n\nRegards,\n${upiName} Team`;
                           window.location.href = `mailto:${email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(emailBody)}`;
                         }}
                         className="py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-lg text-[9px] font-bold uppercase tracking-wider text-center cursor-pointer"
@@ -1746,13 +1688,13 @@ export default function Billing({
                 )}
 
                 {/* Dynamic UPI Payment QR Code */}
-                {selectedInvoice.status !== 'Paid' && (
+                {upiId && selectedInvoice.status !== 'Paid' && (
                   <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-3 flex flex-col items-center">
                     <span className="text-[9px] font-bold text-slate-455 uppercase tracking-wider text-left w-full block">Scan & Pay via UPI</span>
                     
                     {/* Generates standard upi://pay link */}
                     {(() => {
-                      const upiUrl = `upi://pay?pa=${upiId}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=${selectedInvoice.invoiceNumber}`;
+                      const upiUrl = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=${selectedInvoice.invoiceNumber}`;
                       const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(upiUrl)}`;
                       return (
                         <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200/60 shadow-inner flex flex-col items-center">
@@ -1765,7 +1707,7 @@ export default function Billing({
                     {/* Copy UPI Payment Link button */}
                     <button
                       onClick={() => {
-                        const upiUrl = `upi://pay?pa=${upiId}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=${selectedInvoice.invoiceNumber}`;
+                        const upiUrl = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(upiName)}&am=${selectedInvoice.amount}&cu=INR&tn=${selectedInvoice.invoiceNumber}`;
                         navigator.clipboard.writeText(upiUrl);
                         alert(`UPI Payment Link copied to clipboard:\n${upiUrl}`);
                       }}
@@ -1871,7 +1813,7 @@ export default function Billing({
                   const client = clients.find(c => String(c.id) === String(selectedInvoice.clientId));
                   const email = client?.email || '';
                   const subject = `Tax Invoice ${selectedInvoice.invoiceNumber}`;
-                  const body = `Dear ${client?.name || 'Client'},\n\nPlease find details for tax invoice ${selectedInvoice.invoiceNumber} for ₹${selectedInvoice.amount.toLocaleString()} for professional consultancy services.\n\nYou can pay directly using UPI at your convenience:\nUPI Address: ${upiId}\nPayee Name: ${upiName}\nAmount: ₹${selectedInvoice.amount}\nReference Invoice: ${selectedInvoice.invoiceNumber}\n\nThank you for your business,\n${mockFirmSettings.name}`;
+                  const body = `Dear ${client?.name || 'Client'},\n\nPlease find details for tax invoice ${selectedInvoice.invoiceNumber} for ₹${selectedInvoice.amount.toLocaleString()} for professional consultancy services.${upiId ? `\n\nYou can pay directly using UPI at your convenience:\nUPI Address: ${upiId}\nPayee Name: ${upiName}\nAmount: ₹${selectedInvoice.amount}\nReference Invoice: ${selectedInvoice.invoiceNumber}` : ""}\n\nThank you for your business,\n${(activeCompany?.name || 'Your firm')}`;
                   window.location.href = `mailto:${email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
                 }}
               >
@@ -1958,8 +1900,8 @@ export default function Billing({
                       onError={(e) => { e.currentTarget.style.display = 'none'; }}
                     />
                   ) : null}
-                  <h2 className="text-xl font-black text-slate-900 tracking-tight leading-tight">{activeCompany?.name || mockFirmSettings.name}</h2>
-                  <p className="text-[11px] text-slate-600 leading-relaxed whitespace-pre-line">{activeCompany?.address || mockFirmSettings.address}</p>
+                  <h2 className="text-xl font-black text-slate-900 tracking-tight leading-tight">{activeCompany?.name || 'Your firm'}</h2>
+                  <p className="text-[11px] text-slate-600 leading-relaxed whitespace-pre-line">{activeCompany?.address || ''}</p>
                   <div className="flex flex-wrap gap-x-4 text-[11px] font-bold text-slate-800 pt-0.5">
                     {activeCompany?.gstNumber && <span>GSTIN: <strong className="font-mono">{activeCompany.gstNumber}</strong></span>}
                     {(activeCompany as any)?.panNumber && <span>PAN: <strong className="font-mono">{(activeCompany as any).panNumber}</strong></span>}
@@ -2054,11 +1996,11 @@ export default function Billing({
                 <div className="grid grid-cols-2 gap-8">
                   <div className="space-y-1">
                     <p className="font-bold text-slate-800">Payment Collection Details</p>
-                    <p className="text-slate-600 font-medium">Bank: {bankNameVal} | A/c Name: {activeCompany?.name || 'RMK SRS & ASSOCIATES'}</p>
+                    <p className="text-slate-600 font-medium">Bank: {bankNameVal} | A/c Name: {activeCompany?.name || 'Your firm'}</p>
                     <p className="text-slate-655 font-mono text-[10px]">A/c No: {bankAccNoVal} | IFSC: {bankIfscVal} | Branch: {bankBranchVal}</p>
                   </div>
                   <div className="text-right flex flex-col items-end justify-end">
-                    <p className="font-bold text-slate-900">For {activeCompany?.name || mockFirmSettings.name}</p>
+                    <p className="font-bold text-slate-900">For {activeCompany?.name || 'Your firm'}</p>
                     <div className="w-36 border-b border-slate-400 mt-6"></div>
                     <p className="text-[9px] text-slate-400 font-bold uppercase tracking-wider mt-1">Authorised Signatory</p>
                   </div>
@@ -2332,9 +2274,9 @@ export function BillingAnalytics({
 
   const invoiceStats = useMemo(() => {
     const validInvoices = invoices.filter(inv => inv.status !== 'Draft');
-    const totalInvoiced = validInvoices.reduce((sum, inv) => sum + inv.amount, 0);
-    const totalCollected = invoices.filter(inv => inv.status === 'Paid').reduce((sum, inv) => sum + inv.amount, 0);
-    const totalOutstanding = invoices.filter(inv => inv.status === 'Sent' || inv.status === 'Overdue').reduce((sum, inv) => sum + inv.amount, 0);
+    const totalInvoiced = validInvoices.reduce((sum, inv) => sum + paise(inv.amount), 0)/100;
+    const totalCollected = invoices.filter(inv => inv.status === 'Paid').reduce((sum, inv) => sum + paise(inv.amount), 0)/100;
+    const totalOutstanding = invoices.filter(inv => inv.status === 'Sent' || inv.status === 'Overdue').reduce((sum, inv) => sum + paise(inv.amount), 0)/100;
     const collectionRate = totalInvoiced > 0 ? Math.round((totalCollected / totalInvoiced) * 100) : 100;
     
     return {

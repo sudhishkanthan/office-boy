@@ -1,3 +1,6 @@
+import { companyModules, moduleLabels, type ModuleKey } from '../lib/companyModules';
+import { exportWorkspace } from '../lib/workspaceBackup';
+import { resolvePending, fetchDoc } from '../lib/cloudflareD1';
 import React, { useState, useEffect } from 'react';
 import { 
   User as UserIcon, Settings, Lock, Shield, Eye, EyeOff, 
@@ -10,9 +13,10 @@ import { cn } from '../lib/utils';
 import { User, Staff, Company } from '../types/task';
 import ConfirmDialog from './ui/ConfirmDialog';
 import { getFirebaseConfig } from '../lib/firebase';
-import { addSyncListener, flushSyncQueue, getQueue, saveQueue, SyncOperation, SyncStatus } from '../lib/supabase';
+import { addSyncListener, flushSyncQueue, getQueue, SyncOperation, SyncStatus } from '../lib/cloudflareD1';
 
 interface SettingsPageProps {
+  workspaceTools?: React.ReactNode;
   currentUser: User | null;
   staffList: Staff[];
   setStaffList: React.Dispatch<React.SetStateAction<Staff[]>>;
@@ -28,11 +32,11 @@ interface SettingsPageProps {
   onClearInvoices?: () => void;
   onClearTransactions?: () => void;
   onOpenSuperAdmin?: () => void;
-  onImportDummyData?: () => void;
   onLaunchDesigner?: (mode?: 'invoice' | 'payslip') => void;
 }
 
 export default function SettingsPage({
+  workspaceTools,
   currentUser,
   staffList,
   setStaffList,
@@ -48,7 +52,6 @@ export default function SettingsPage({
   onClearInvoices,
   onClearTransactions,
   onOpenSuperAdmin,
-  onImportDummyData,
   onLaunchDesigner
 }: SettingsPageProps) {
   // Sub-tab state
@@ -140,7 +143,9 @@ export default function SettingsPage({
 
   // Sync state
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('online');
-  const [syncQueue, setSyncQueue] = useState<SyncOperation[]>([]);
+  const [allPending, setSyncQueue] = useState<SyncOperation[]>([]);
+  const syncQueue = allPending.filter(op => !!activeCompanyId && (op.companyId === activeCompanyId || (op.collection === 'companies' && op.docId === activeCompanyId)) && currentUser?.role === 'Admin');
+  const [cloudRecord, setCloudRecord] = useState<unknown>(null);
   const [conflictOp, setConflictOp] = useState<SyncOperation | null>(null);
 
   useEffect(() => {
@@ -156,23 +161,31 @@ export default function SettingsPage({
     setSyncQueue(getQueue());
   };
 
-  const handleClearSyncQueue = () => {
-    if (window.confirm("Are you sure you want to clear the pending sync queue? Unsaved local changes will not be pushed to Supabase.")) {
-      saveQueue([]);
-      setSyncQueue([]);
+  const handleResolveConflict = async (op: SyncOperation, resolution: 'local' | 'cloud' | 'merge') => {
+    try {
+      if (!syncQueue.some(item => item.id === op.id)) throw Error('The pending edit changed. Refresh and try again.');
+      await resolvePending(op, resolution, cloudRecord);
+      setConflictOp(null);
+      alert(`Conflict resolved using ${resolution} state override.`);
+    } catch (error) {
+      setConflictOp(null);
+      alert(String(error));
+    } finally {
+      setSyncQueue(getQueue());
     }
   };
 
-  const handleResolveConflict = (op: SyncOperation, resolution: 'local' | 'cloud' | 'merge') => {
-    const queue = getQueue().filter(o => o.id !== op.id);
-    saveQueue(queue);
-    setSyncQueue(queue);
-    setConflictOp(null);
-    alert(`Conflict resolved using ${resolution} state override.`);
-  };
+  const previewRecord = (record:unknown) => JSON.stringify(record,(key,value)=>
+    /password|pin|token|secret|activationKey|apiKey|bankAccNo/i.test(key)?'••••':value,2);
 
-  const handleSimulateConflict = (op: SyncOperation) => {
-    setConflictOp(op);
+  const reviewConflict = async (op: SyncOperation) => {
+    try {
+      const remote = await fetchDoc(op.collection, op.docId, op.companyId);
+      setCloudRecord(remote);
+      setConflictOp(op);
+    } catch {
+      alert('Cloud record unavailable. Reconnect before resolving this edit.');
+    }
   };
 
   const handleConnectGoogle = async () => {
@@ -295,6 +308,8 @@ export default function SettingsPage({
   // Firm Info States (for admin only)
   const isAdmin = currentUser?.role === 'Admin';
   const activeCompany = companies.find(c => c.id === activeCompanyId);
+  const [modules, setModules] = useState(()=>companyModules(activeCompany));
+  const enabled = companyModules(activeCompany);
   const [companyName, setCompanyName] = useState(activeCompany?.name || '');
   const [companyAddress, setCompanyAddress] = useState((activeCompany as any)?.address || '');
   const [companyGST, setCompanyGST] = useState(activeCompany?.gstNumber || '');
@@ -303,14 +318,14 @@ export default function SettingsPage({
   const [companyLogoUrl, setCompanyLogoUrl] = useState((activeCompany as any)?.logoUrl || '');
   const [companyThemeColor, setCompanyThemeColor] = useState((activeCompany as any)?.themeColor || '#215893');
   const [companySignatoryTitle, setCompanySignatoryTitle] = useState((activeCompany as any)?.signatoryTitle || 'Authorized Signatory');
-  const [companyBankName, setCompanyBankName] = useState((activeCompany as any)?.bankName || 'HDFC Bank');
-  const [companyBankAccNo, setCompanyBankAccNo] = useState((activeCompany as any)?.bankAccNo || '50200087654321');
-  const [companyBankIfsc, setCompanyBankIfsc] = useState((activeCompany as any)?.bankIfsc || 'HDFC0000123');
-  const [companyBankBranch, setCompanyBankBranch] = useState((activeCompany as any)?.bankBranch || 'Chennai Main');
+  const [companyBankName, setCompanyBankName] = useState((activeCompany as any)?.bankName || '');
+  const [companyBankAccNo, setCompanyBankAccNo] = useState((activeCompany as any)?.bankAccNo || '');
+  const [companyBankIfsc, setCompanyBankIfsc] = useState((activeCompany as any)?.bankIfsc || '');
+  const [companyBankBranch, setCompanyBankBranch] = useState((activeCompany as any)?.bankBranch || '');
   const [companyInvoiceTerms, setCompanyInvoiceTerms] = useState((activeCompany as any)?.invoiceTerms || 'We declare that this invoice shows the actual price of the services described and that all particulars are true and correct. Full payment is due upon receipt of this invoice.');
 
   // ERP ledger mappings
-  const [companyLedgerBank, setCompanyLedgerBank] = useState((activeCompany as any)?.ledgerBankName || 'HDFC Bank Account');
+  const [companyLedgerBank, setCompanyLedgerBank] = useState((activeCompany as any)?.ledgerBankName || 'Bank Account');
   const [companyLedgerCash, setCompanyLedgerCash] = useState((activeCompany as any)?.ledgerCashName || 'Cash in Hand');
   const [companyLedgerUpi, setCompanyLedgerUpi] = useState((activeCompany as any)?.ledgerUpiName || 'UPI Wallet Ledger');
   const [companyLedgerIncome, setCompanyLedgerIncome] = useState((activeCompany as any)?.ledgerIncomeName || 'Service Income');
@@ -324,6 +339,8 @@ export default function SettingsPage({
 
   useEffect(() => {
     if (activeCompany) {
+      setModules(companyModules(activeCompany));
+      setPreviewTab('invoice');
       setCompanyName(activeCompany.name || '');
       setCompanyGeminiKey(activeCompany.geminiApiKey || '');
       setCompanyAddress((activeCompany as any).address || '');
@@ -333,13 +350,13 @@ export default function SettingsPage({
       setCompanyLogoUrl((activeCompany as any).logoUrl || '');
       setCompanyThemeColor((activeCompany as any).themeColor || '#215893');
       setCompanySignatoryTitle((activeCompany as any).signatoryTitle || 'Authorized Signatory');
-      setCompanyBankName((activeCompany as any).bankName || 'HDFC Bank');
-      setCompanyBankAccNo((activeCompany as any).bankAccNo || '50200087654321');
-      setCompanyBankIfsc((activeCompany as any).bankIfsc || 'HDFC0000123');
-      setCompanyBankBranch((activeCompany as any).bankBranch || 'Chennai Main');
+      setCompanyBankName((activeCompany as any).bankName || '');
+      setCompanyBankAccNo((activeCompany as any).bankAccNo || '');
+      setCompanyBankIfsc((activeCompany as any).bankIfsc || '');
+      setCompanyBankBranch((activeCompany as any).bankBranch || '');
       setCompanyInvoiceTerms((activeCompany as any).invoiceTerms || 'We declare that this invoice shows the actual price of the services described and that all particulars are true and correct. Full payment is due upon receipt of this invoice.');
 
-      setCompanyLedgerBank((activeCompany as any).ledgerBankName || 'HDFC Bank Account');
+      setCompanyLedgerBank((activeCompany as any).ledgerBankName || 'Bank Account');
       setCompanyLedgerCash((activeCompany as any).ledgerCashName || 'Cash in Hand');
       setCompanyLedgerUpi((activeCompany as any).ledgerUpiName || 'UPI Wallet Ledger');
       setCompanyLedgerIncome((activeCompany as any).ledgerIncomeName || 'Service Income');
@@ -394,6 +411,7 @@ export default function SettingsPage({
         return {
           ...c,
           name: companyName.trim(),
+          modules: {...c.modules,...modules},
           gstNumber: companyGST.trim(),
           address: companyAddress.trim(),
           upiId: companyUPI.trim(),
@@ -423,22 +441,20 @@ export default function SettingsPage({
     setTimeout(() => setFirmSuccess(false), 2000);
   };
 
-  const handleExportBackup = () => {
+  const handleExportBackup = async () => {
     try {
-      const backupData = {
-        exportedAt: new Date().toISOString(),
-        user: currentUser,
-        companies,
-        staffList,
-        localStorageDump: { ...localStorage }
-      };
-      const blob = new Blob([JSON.stringify(backupData, null, 2)], { type: 'application/json' });
+      if (!currentUser) return;
+      const result = await window.electronAPI?.loadAppData();
+      if (result && !result.success) throw Error(result.error);
+      const source = result?.data || JSON.parse(localStorage.getItem('office-boy-data') || 'null');
+      const content = await exportWorkspace(source,currentUser,companies);
+      const blob = new Blob([content], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
       link.download = `rmk-srs-backup-${new Date().toISOString().split('T')[0]}.json`;
       link.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
     } catch (err) {
       console.error(err);
       alert("Failed to export database backup.");
@@ -473,7 +489,7 @@ export default function SettingsPage({
     { id: 'google', label: 'Google Drive Link', icon: Cloud },
     { id: 'firm', label: 'Firm Details', icon: Building, adminOnly: true },
     { id: 'templates', label: 'Invoice & Payslip Designer', icon: Layers, adminOnly: true },
-    { id: 'backups', label: 'Backup & Database', icon: Database },
+    { id: 'backups', label: 'Backup & Database', icon: Database, adminOnly: true },
     { id: 'danger', label: 'Danger Zone', icon: AlertTriangle }
   ];
   const visibleSections = sidebarSections.filter(s => !s.adminOnly || isAdmin);
@@ -1012,7 +1028,7 @@ export default function SettingsPage({
                         type="text"
                         value={companyGST}
                         onChange={(e) => setCompanyGST(e.target.value)}
-                        placeholder="e.g. 29ABCDE1234F1Z5"
+                        placeholder="GSTIN"
                         className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-[#215893]/15 focus:border-[#215893] transition-all font-semibold"
                       />
                     </div>
@@ -1035,7 +1051,7 @@ export default function SettingsPage({
                         type="text"
                         value={companyUPI}
                         onChange={(e) => setCompanyUPI(e.target.value)}
-                        placeholder="e.g. billing@obss"
+                        placeholder="Your UPI ID"
                         className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-[#215893]/15 focus:border-[#215893] transition-all font-semibold"
                       />
                     </div>
@@ -1045,7 +1061,7 @@ export default function SettingsPage({
                         type="text"
                         value={companyUPIName}
                         onChange={(e) => setCompanyUPIName(e.target.value)}
-                        placeholder="e.g. OBSS Advisory"
+                        placeholder="Payee name"
                         className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-[#215893]/15 focus:border-[#215893] transition-all font-semibold"
                       />
                     </div>
@@ -1062,6 +1078,24 @@ export default function SettingsPage({
                     />
                     <p className="text-[9px] text-slate-450 font-semibold mt-0.5 ml-1">If configured, this key will be shared in the background and utilized by all company staff members automatically.</p>
                   </div>
+
+                  <fieldset className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/40 p-4">
+                    <legend className="px-1 text-[10px] font-black uppercase tracking-widest text-[#215893]">Company modules</legend>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {(Object.keys(moduleLabels) as ModuleKey[]).map(key=>(
+                        <label key={key} className="flex items-center justify-between gap-2 cursor-pointer rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-semibold text-slate-700">
+                          {moduleLabels[key]}
+                          <input type="checkbox" role="switch" checked={modules[key]}
+                            onChange={event=>{
+                              const checked=event.target.checked;
+                              setModules(previous=>({...previous,[key]:checked}));
+                            }}
+                            className="relative h-5 w-9 shrink-0 cursor-pointer appearance-none rounded-full bg-slate-300 transition-colors checked:bg-[#215893] after:absolute after:left-0.5 after:top-0.5 after:h-4 after:w-4 after:rounded-full after:bg-white after:shadow-sm after:transition-transform checked:after:translate-x-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#215893]" />
+                        </label>
+                      ))}
+                    </div>
+                    <p className="text-[10px] text-slate-500">Save to apply these choices to this firm. Turning a module off keeps its records. Billing and payroll still record transactions when Ledger is hidden.</p>
+                  </fieldset>
 
                   <div className="flex justify-end pt-2">
                     <button
@@ -1145,7 +1179,7 @@ export default function SettingsPage({
                   </div>
 
                   {/* Card 2: Payslip Designer */}
-                  <div className="p-5 rounded-2xl bg-gradient-to-br from-emerald-50/70 via-white to-slate-50/50 border border-emerald-100/80 shadow-sm hover:shadow-md transition-all flex flex-col justify-between group">
+                  {enabled.payroll && <div className="p-5 rounded-2xl bg-gradient-to-br from-emerald-50/70 via-white to-slate-50/50 border border-emerald-100/80 shadow-sm hover:shadow-md transition-all flex flex-col justify-between group">
                     <div className="space-y-3">
                       <div className="flex items-center justify-between">
                         <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-800 flex items-center justify-center font-bold shadow-inner">
@@ -1179,7 +1213,7 @@ export default function SettingsPage({
                         <span>Launch Payslip Studio</span>
                       </button>
                     </div>
-                  </div>
+                  </div>}
                 </div>
 
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
@@ -1240,7 +1274,7 @@ export default function SettingsPage({
                             type="text" 
                             value={companyBankName}
                             onChange={(e) => setCompanyBankName(e.target.value)}
-                            placeholder="e.g. HDFC Bank"
+                            placeholder="Bank name"
                             className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-[#215893]/15 focus:border-[#215893] transition-all font-semibold"
                           />
                         </div>
@@ -1250,7 +1284,7 @@ export default function SettingsPage({
                             type="text" 
                             value={companyBankAccNo}
                             onChange={(e) => setCompanyBankAccNo(e.target.value)}
-                            placeholder="e.g. 50200087654321"
+                            placeholder="Account number"
                             className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-[#215893]/15 focus:border-[#215893] transition-all font-semibold font-mono"
                           />
                         </div>
@@ -1260,7 +1294,7 @@ export default function SettingsPage({
                             type="text" 
                             value={companyBankIfsc}
                             onChange={(e) => setCompanyBankIfsc(e.target.value)}
-                            placeholder="e.g. HDFC0000123"
+                            placeholder="IFSC"
                             className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-[#215893]/15 focus:border-[#215893] transition-all font-semibold font-mono uppercase"
                           />
                         </div>
@@ -1270,7 +1304,7 @@ export default function SettingsPage({
                             type="text" 
                             value={companyBankBranch}
                             onChange={(e) => setCompanyBankBranch(e.target.value)}
-                            placeholder="e.g. Chennai Main Branch"
+                            placeholder="Branch name"
                             className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-[#215893]/15 focus:border-[#215893] transition-all font-semibold"
                           />
                         </div>
@@ -1290,7 +1324,7 @@ export default function SettingsPage({
                     </div>
 
                     {/* D. ERP Settings */}
-                    <div className="p-4 bg-slate-55/40 border border-slate-200/80 rounded-2xl space-y-4">
+                    {enabled.ledger && <div className="p-4 bg-slate-55/40 border border-slate-200/80 rounded-2xl space-y-4">
                       <h4 className="text-[10px] font-black text-slate-400 uppercase tracking-widest">D. ERP Ledger Account Names (Tally / Zoho Mapping)</h4>
                       <p className="text-[10px] text-slate-450 font-medium">Map custom account names matching your official chart of accounts for ledger importing.</p>
                       
@@ -1377,7 +1411,7 @@ export default function SettingsPage({
                           </div>
                         </div>
                       </div>
-                    </div>
+                    </div>}
 
                     <div className="flex justify-end pt-2 shrink-0">
                       <button
@@ -1407,18 +1441,18 @@ export default function SettingsPage({
                         >
                           Invoice
                         </button>
-                        <button 
+                        {enabled.payroll && <button
                           type="button"
                           onClick={() => setPreviewTab('payslip')}
                           className={cn("px-2.5 py-1 rounded-md transition-all cursor-pointer", previewTab === 'payslip' ? "bg-white text-slate-800 shadow-sm font-black" : "text-slate-500 hover:text-slate-800")}
                         >
                           Payslip
-                        </button>
+                        </button>}
                       </div>
                     </div>
 
                     <div className="flex-1 bg-white border border-slate-200 rounded-xl p-5 shadow-md flex flex-col justify-between text-xs select-none relative overflow-hidden">
-                      {previewTab === 'invoice' ? (
+                      {!enabled.payroll || previewTab === 'invoice' ? (
                         <div className="flex flex-col justify-between h-full space-y-4">
                           <div className="space-y-4">
                             <div className="flex justify-between items-start gap-2">
@@ -1428,8 +1462,8 @@ export default function SettingsPage({
                                 ) : (
                                   <div className="w-6 h-6 rounded bg-slate-200 flex items-center justify-center font-black text-[9px] text-slate-500">Logo</div>
                                 )}
-                                <div className="font-extrabold text-slate-800 leading-tight text-[11px]">{companyName || 'RMK SRS & ASSOCIATES'}</div>
-                                <div className="text-[7px] text-slate-400 leading-normal max-w-[150px] truncate">{companyAddress || 'No. 12, Main Road, Auditor Colony, Chennai'}</div>
+                                <div className="font-extrabold text-slate-800 leading-tight text-[11px]">{companyName || 'Your firm'}</div>
+                                <div className="text-[7px] text-slate-400 leading-normal max-w-[150px] truncate">{companyAddress || 'Firm address'}</div>
                               </div>
                               <div className="text-right space-y-1">
                                 <div className="text-sm font-black tracking-tight" style={{ color: companyThemeColor }}>INVOICE</div>
@@ -1469,13 +1503,13 @@ export default function SettingsPage({
                             <div className="flex justify-between items-end border-t border-slate-200/60 pt-2 text-[8px]">
                               <div className="text-left font-sans text-slate-500 leading-normal space-y-0.5">
                                 <p className="font-bold text-slate-850">Wire Details:</p>
-                                <p>Bank: {companyBankName || 'HDFC Bank'}</p>
-                                <p className="font-mono">A/c: {companyBankAccNo || '50200087654321'}</p>
-                                <p className="font-mono">IFSC: {companyBankIfsc || 'HDFC0000123'}</p>
+                                <p>Bank: {companyBankName || ''}</p>
+                                <p className="font-mono">A/c: {companyBankAccNo || ''}</p>
+                                <p className="font-mono">IFSC: {companyBankIfsc || ''}</p>
                               </div>
                               <div className="text-right flex flex-col items-end">
                                 <div className="h-6 w-16 border-b border-slate-300"></div>
-                                <p className="text-[6px] font-black text-slate-400 uppercase tracking-widest mt-1">For {companyName || 'RMK SRS & ASSOCIATES'}</p>
+                                <p className="text-[6px] font-black text-slate-400 uppercase tracking-widest mt-1">For {companyName || 'Your firm'}</p>
                                 <p className="text-[6px] font-bold text-slate-400">{companySignatoryTitle || 'Authorized Signatory'}</p>
                               </div>
                             </div>
@@ -1495,7 +1529,7 @@ export default function SettingsPage({
                                 ) : (
                                   <div className="w-6 h-6 rounded bg-slate-200 flex items-center justify-center font-black text-[9px] text-slate-500">Logo</div>
                                 )}
-                                <div className="font-extrabold text-slate-800 leading-tight text-[11px]">{companyName || 'RMK SRS & ASSOCIATES'}</div>
+                                <div className="font-extrabold text-slate-800 leading-tight text-[11px]">{companyName || 'Your firm'}</div>
                                 <div className="text-[7px] text-slate-450 font-extrabold uppercase tracking-widest">Office Operations Ledger</div>
                               </div>
                               <div className="text-right">
@@ -1550,7 +1584,7 @@ export default function SettingsPage({
               </div>
             )}
 
-            {settingsSection === 'backups' && (
+            {settingsSection === 'backups' && isAdmin && (
               <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-300">
                 <div className="border-b border-slate-100 pb-4 text-left">
                   <h3 className="font-bold text-slate-900 text-sm uppercase tracking-wider">System Backup & Diagnostics</h3>
@@ -1573,15 +1607,17 @@ export default function SettingsPage({
                     </button>
                   </div>
                   <p className="text-[10px] text-slate-400 leading-relaxed font-medium p-4 bg-slate-50 border border-slate-200 rounded-2xl">
-                    Warning: Resetting to defaults will erase custom tasks, documents, and client configurations, and reload pre-configured mock data metrics.
+                    Warning: Resetting to defaults will erase custom tasks, documents, and client configurations, and other local workspace data.
                   </p>
                 </div>
 
-                {/* Supabase Sync Diagnostics */}
+                {isAdmin && workspaceTools}
+
+                {/* Cloudflare D1 Sync Diagnostics */}
                 <div className="border-t border-slate-100 pt-6 space-y-4">
                   <div className="flex items-center justify-between">
                     <div className="text-left">
-                      <h4 className="text-xs font-bold text-slate-800 uppercase tracking-widest">Real-Time Supabase Sync Dashboard</h4>
+                      <h4 className="text-xs font-bold text-slate-800 uppercase tracking-widest">Real-Time Cloudflare D1 Sync Dashboard</h4>
                       <p className="text-[10px] text-slate-400 font-medium mt-0.5">Monitor local offline change queue status and database synchronization logs.</p>
                     </div>
                     <span className={cn(
@@ -1612,13 +1648,6 @@ export default function SettingsPage({
                       >
                         <RefreshCw className="w-3.5 h-3.5" /> Force Sync Now
                       </button>
-                      <button
-                        onClick={handleClearSyncQueue}
-                        disabled={syncQueue.length === 0}
-                        className="py-2.5 px-4 bg-rose-50 hover:bg-rose-100 border border-rose-250 disabled:opacity-40 disabled:cursor-not-allowed text-rose-600 text-xs font-bold rounded-xl transition-all shadow-sm flex items-center justify-center gap-2 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" /> Clear Queue
-                      </button>
                     </div>
                   </div>
 
@@ -1648,7 +1677,7 @@ export default function SettingsPage({
                                 {new Date(op.timestamp).toLocaleTimeString()}
                               </span>
                               <button
-                                onClick={() => handleSimulateConflict(op)}
+                                onClick={() => reviewConflict(op)}
                                 className="px-2 py-1 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-700 rounded-lg text-[9px] font-bold"
                               >
                                 Resolve Conflict
@@ -1660,25 +1689,7 @@ export default function SettingsPage({
                     </div>
                   ) : (
                     <div className="p-6 bg-slate-50/30 border border-slate-100 rounded-2xl text-center">
-                      <p className="text-xs text-slate-400 font-medium">All changes synced. Local storage queue is empty.</p>
-                      {/* Button to simulate a mock conflict for verification */}
-                      <button
-                        onClick={() => {
-                          const mockOp: SyncOperation = {
-                            id: `op-mock-${Date.now()}`,
-                            type: 'upsert',
-                            collection: 'tasks',
-                            docId: 'task-mock-123',
-                            data: { title: "Complete GST Audit (Local Edit)", status: "Review", progress: 75 },
-                            timestamp: Date.now()
-                          };
-                          saveQueue([mockOp]);
-                          setSyncQueue([mockOp]);
-                        }}
-                        className="mt-3 text-[10px] text-[#215893] hover:underline font-bold uppercase tracking-wider"
-                      >
-                        [Developers] Populate Mock Sync Conflict
-                      </button>
+                      <p className="text-xs text-slate-400 font-medium">No pending company edits available for review.</p>
                     </div>
                   )}
                 </div>
@@ -1697,7 +1708,7 @@ export default function SettingsPage({
                     <div className="space-y-1">
                       <h4 className="text-sm font-bold text-rose-900">Delete My Profile & Workspace Data</h4>
                       <p className="text-xs text-rose-600/80 leading-relaxed font-medium">
-                        Permanently wipe your account registration, associated company details, and all transaction/task logs from Supabase.
+                        Permanently wipe your account registration, associated company details, and all transaction/task logs from Cloudflare D1.
                       </p>
                     </div>
                     <button
@@ -1714,7 +1725,7 @@ export default function SettingsPage({
         </div>
       )}
 
-      {activeSubTab === 'maintenance' && (
+      {activeSubTab === 'maintenance' && isAdmin && (
         <div className="space-y-8 animate-in fade-in duration-500">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-6 border-b border-slate-100">
             <div>
@@ -1761,30 +1772,6 @@ export default function SettingsPage({
             ))}
           </div>
 
-          {onImportDummyData && (
-            <div className="bg-[#215893]/5 border border-[#215893]/20 rounded-2xl p-6 flex flex-col md:flex-row items-center justify-between gap-6">
-              <div className="flex items-center gap-4 text-left">
-                <div className="w-12 h-12 bg-[#215893] text-[#ffd133] rounded-2xl flex items-center justify-center font-black text-xl shadow-md shrink-0">
-                  ⚡
-                </div>
-                <div>
-                  <h3 className="font-black text-slate-900 text-sm uppercase tracking-wider">Testing & Demo Data Suite</h3>
-                  <p className="text-xs text-slate-600 font-medium mt-0.5 max-w-lg">
-                    Populate your workspace with sample clients, audit mandates, GST invoices, cash ledger transactions, and documents for feature testing.
-                  </p>
-                </div>
-              </div>
-              <button
-                onClick={() => {
-                  onImportDummyData();
-                }}
-                className="px-6 py-3.5 bg-[#215893] hover:bg-slate-900 active:scale-95 text-white rounded-xl text-xs font-black uppercase tracking-wider shadow-md transition-all shrink-0 cursor-pointer"
-              >
-                Import Dummy Testing Data
-              </button>
-            </div>
-          )}
-
           <div className="pt-8 block">
             <div className="bg-rose-600 rounded-md p-8 text-white shadow-xl shadow-rose-100 flex flex-col md:flex-row items-center justify-between gap-8 text-center md:text-left">
                <div className="space-y-2">
@@ -1816,7 +1803,7 @@ export default function SettingsPage({
       )}
 
       {/* ── CONFLICT RESOLUTION MODAL ── */}
-      {conflictOp && (
+      {conflictOp && syncQueue.some(item=>item.id===conflictOp.id) && currentUser?.role === 'Admin' && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
           <div className="bg-white rounded-2xl shadow-xl max-w-xl w-full border border-slate-200 overflow-hidden flex flex-col animate-in zoom-in-95 duration-205">
             <div className="px-6 py-4 bg-amber-500 text-white flex justify-between items-center">
@@ -1831,7 +1818,7 @@ export default function SettingsPage({
             
             <div className="p-6 space-y-4 text-left">
               <p className="text-xs text-slate-500 font-medium leading-relaxed">
-                The pending operation for <span className="font-bold text-slate-800">{conflictOp.collection}</span> (ID: <span className="font-mono bg-slate-50 p-1 rounded border text-slate-600">{conflictOp.docId}</span>) has edit collisions with the remote Supabase database state.
+                The pending operation for <span className="font-bold text-slate-800">{conflictOp.collection}</span> (ID: <span className="font-mono bg-slate-50 p-1 rounded border text-slate-600">{conflictOp.docId}</span>) is awaiting sync with Cloudflare D1.
               </p>
 
               <div className="grid grid-cols-2 gap-4">
@@ -1842,7 +1829,7 @@ export default function SettingsPage({
                     <span className="text-[10px] font-bold text-blue-700 uppercase tracking-widest">Local Client Edit</span>
                   </div>
                   <pre className="text-[9px] font-mono bg-white p-3 border border-blue-100 rounded-xl overflow-x-auto max-h-[140px]">
-                    {JSON.stringify(conflictOp.data || { type: conflictOp.type }, null, 2)}
+                    {previewRecord(conflictOp.data || { type: conflictOp.type })}
                   </pre>
                 </div>
 
@@ -1853,20 +1840,7 @@ export default function SettingsPage({
                     <span className="text-[10px] font-bold text-emerald-700 uppercase tracking-widest">Cloud Database State</span>
                   </div>
                   <pre className="text-[9px] font-mono bg-white p-3 border border-emerald-100 rounded-xl overflow-x-auto max-h-[140px]">
-                    {JSON.stringify(
-                      conflictOp.collection === 'tasks' ? {
-                        title: "Complete GST Audit (Cloud Edit)",
-                        status: "In Progress",
-                        progress: 25,
-                        updatedBy: "Admin"
-                      } : {
-                        name: "Client Corp (Cloud State)",
-                        gstNumber: "29ABCDE1234F1Z5",
-                        balance: 4500
-                      },
-                      null,
-                      2
-                    )}
+                    {previewRecord(cloudRecord ?? "No cloud record")}
                   </pre>
                 </div>
               </div>
@@ -1887,6 +1861,7 @@ export default function SettingsPage({
                     Keep Cloud
                   </button>
                   <button
+                    disabled={conflictOp.type === 'delete' || !cloudRecord}
                     onClick={() => handleResolveConflict(conflictOp, 'merge')}
                     className="py-2.5 px-3 bg-amber-500 hover:bg-amber-455 text-white text-[10px] font-black uppercase tracking-wider rounded-xl transition-all shadow-md active:scale-95 cursor-pointer"
                   >

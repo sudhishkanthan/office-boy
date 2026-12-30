@@ -1,151 +1,79 @@
 import { db } from '../../lib/firebase';
-import { collection, doc, setDoc, getDoc, getDocs, query, where } from 'firebase/firestore';
-import { LicenseData, SubscriptionPlanId } from './types';
+import { doc, getDocFromServer, runTransaction } from 'firebase/firestore';
+import type { LicenseData, UserSubscriptionInfo } from './types';
+import { graceMs, normalize, verify } from './policy';
+
+const cacheKey = (uid: string) => 'office-boy-verified-v1:' + uid;
+export function clearVerified(uid: string) {
+  localStorage.removeItem(cacheKey(uid));
+  for (const field of ['status','plan','key','expiry']) localStorage.removeItem('license_' + field + '_' + uid);
+}
+
+function bound(info: UserSubscriptionInfo, at: number): UserSubscriptionInfo {
+  return {...info, validUntil: Math.min(at + graceMs, info.expiryDate ? Date.parse(info.expiryDate) : Infinity)};
+}
 
 export const licenseService = {
-  /**
-   * Generates a cryptographically secure professional license key in the form OBSS-XXXX-XXXX-XXXX-XXXX
-   */
   generateSecureKey(): string {
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-    const segment = () => Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-    return `OBSS-${segment()}-${segment()}-${segment()}-${segment()}`;
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+    let value = '';
+    while (value.length < 16) {
+      const byte = crypto.getRandomValues(new Uint8Array(1))[0];
+      if (byte < 252) value += alphabet[byte % 36];
+    }
+    return 'OBSS-' + value.match(/.{4}/g)!.join('-');
   },
 
-  /**
-   * Generates a new active license record and saves it to Firestore or local fallback
-   */
-  async createLicense(
-    userUid: string,
-    email: string,
-    planId: SubscriptionPlanId
-  ): Promise<LicenseData> {
-    const key = this.generateSecureKey();
-    const activationDate = new Date();
-    
-    let expiryDate: string | undefined;
-    if (planId === 'yearly') {
-      const exp = new Date(activationDate);
-      exp.setDate(exp.getDate() + 365);
-      expiryDate = exp.toISOString();
-    }
-
-    const payload: LicenseData = {
-      key,
-      userUid,
-      email: email.toLowerCase(),
-      planId,
-      status: 'Active',
-      activationDate: activationDate.toISOString(),
-      expiryDate,
-      createdAt: new Date().toISOString()
-    };
-
-    // 1. Save to Firestore
-    if (db) {
-      try {
-        await setDoc(doc(db, 'licenses', key), payload);
-        console.log("License key successfully saved to Firestore:", key);
-      } catch (e) {
-        console.error("Failed to save license in Firestore. Using local storage fallback:", e);
-        this.saveToLocalLicenses(payload);
-      }
-    } else {
-      console.warn("Firestore not available. Saving license locally.");
-      this.saveToLocalLicenses(payload);
-    }
-
-    return payload;
-  },
-
-  /**
-   * Performs 6-stage verification checks on the license key entered
-   */
-  async validateLicense(
-    key: string,
-    email: string,
-    userUid: string
-  ): Promise<{ isValid: boolean; error?: string; licenseData?: LicenseData }> {
-    let license: LicenseData | null = null;
-    const cleanKey = key.trim();
-    const cleanEmail = email.toLowerCase().trim();
-
-    // 1. Fetch from Firestore if initialized
-    if (db) {
-      try {
-        const docRef = doc(db, 'licenses', cleanKey);
-        const docSnap = await getDoc(docRef);
-        if (docSnap.exists()) {
-          license = docSnap.data() as LicenseData;
-        }
-      } catch (e) {
-        console.error("Error reading license from Firestore. Trying local backup:", e);
-      }
-    }
-
-    // 2. Try local fallback if not found in Firestore
-    if (!license) {
-      const localList = this.getLocalLicenses();
-      license = localList.find(l => l.key === cleanKey) || null;
-    }
-
-    // Check 1: License exists
-    if (!license) {
-      return { isValid: false, error: "License key does not exist. Please check your spelling." };
-    }
-
-    // Check 2: User email matches
-    if (license.email.toLowerCase() !== cleanEmail) {
-      return { isValid: false, error: `License email mismatch. The key is registered to ${license.email}.` };
-    }
-
-    // Check 3: Google account UID matches
-    if (license.userUid !== userUid) {
-      return { isValid: false, error: "Google Account UID mismatch. Please login with the correct account." };
-    }
-
-    // Check 4: License is active / not revoked
-    if (license.status === 'Revoked') {
-      return { isValid: false, error: "This license key has been revoked by the administrator." };
-    }
-    if (license.status !== 'Active') {
-      return { isValid: false, error: `License status is currently: ${license.status}.` };
-    }
-
-    // Check 5: License is not expired
-    if (license.expiryDate) {
-      const expDate = new Date(license.expiryDate);
-      if (expDate.getTime() < Date.now()) {
-        return { isValid: false, error: `Your yearly subscription expired on ${expDate.toLocaleDateString('en-GB')}.` };
-      }
-    }
-
-    // All validation stages passed successfully
-    return { isValid: true, licenseData: license };
-  },
-
-  /**
-   * Save to local fallback licenses storage
-   */
-  saveToLocalLicenses(lic: LicenseData) {
+  async check(uid: string, email: string, name: string, photoURL?: string): Promise<UserSubscriptionInfo> {
+    const fresh: UserSubscriptionInfo = {uid,email:normalize(email),name,role:'User',
+      licenseStatus:'Unlicensed',registrationDate:new Date().toISOString(),...(photoURL ? {photoURL} : {})};
+    const store = db;
     try {
-      const list = this.getLocalLicenses();
-      const updated = [lic, ...list.filter(item => item.key !== lic.key)];
-      localStorage.setItem('obss-local-licenses', JSON.stringify(updated));
-    } catch (e) {
-      console.error("Failed to save license locally:", e);
+      if (!store) throw Error('Licensing database unavailable');
+      const ref = doc(store,'users',uid);
+      const profile = await getDocFromServer(ref);
+      if (!profile.exists()) {
+        clearVerified(uid);
+        await runTransaction(store,async tx => {
+          if (!(await tx.get(ref)).exists()) tx.set(ref,fresh);
+        });
+        return fresh;
+      }
+      const info = profile.data() as UserSubscriptionInfo;
+      const prior = localStorage.getItem(cacheKey(uid));
+      if (info.licenseStatus !== 'Active' || !info.licenseKey || info.uid !== uid ||
+          normalize(info.email) !== fresh.email || (prior && JSON.parse(prior).info.licenseKey !== info.licenseKey))
+        clearVerified(uid);
+      const license = info.licenseStatus === 'Active' && info.licenseKey
+        ? (await getDocFromServer(doc(store,'licenses',info.licenseKey))).data() as LicenseData | undefined
+        : undefined;
+      const checked = verify(info,license,uid,email);
+      clearVerified(uid);
+      if (checked.licenseStatus === 'Active') {
+        try {
+          localStorage.setItem(cacheKey(uid),JSON.stringify({info:checked,license,at:Date.now()}));
+        } catch { /* Online verification still succeeded. */ }
+      }
+      localStorage.setItem('license_status_' + uid,checked.licenseStatus);
+      return bound(checked,Date.now());
+    } catch (error: any) {
+      if (!['unavailable','deadline-exceeded'].includes(error?.code)) {
+        clearVerified(uid);
+        return fresh;
+      }
+      try {
+        const cached = JSON.parse(localStorage.getItem(cacheKey(uid)) || 'null');
+        const age = Date.now() - cached?.at;
+        if (age >= 0 && age < graceMs) return bound(verify(cached.info,cached.license,uid,email),cached.at);
+      } catch { /* Unreadable cache grants no access. */ }
+      return fresh;
     }
   },
 
-  /**
-   * Load local fallback licenses list
-   */
-  getLocalLicenses(): LicenseData[] {
-    try {
-      const saved = localStorage.getItem('obss-local-licenses');
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
+  async validateLicense(key: string,email: string,uid: string) {
+    const info = await this.check(uid,email,email);
+    if (info.licenseStatus !== 'Active' || info.licenseKey !== key.trim().toUpperCase())
+      return {isValid:false,error:'This key is invalid, expired, revoked or belongs to another account.'};
+    return {isValid:true,licenseData:{key:info.licenseKey,planId:info.planId,expiryDate:info.expiryDate}};
   }
 };

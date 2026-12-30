@@ -7,10 +7,9 @@ import {
 import { Company, Staff, User as AppUser } from '../types/task';
 import { cn } from '../lib/utils';
 import { verifyAndConsumePairing } from '../lib/pairingService';
-import { DEMO_COMPANIES } from '../mockData';
 
 interface MobileLoginScreenProps {
-  onSelectUser: (profile: { email: string; name: string; company?: any }) => void;
+  onSelectUser: (profile: { email: string; name: string; pairedCompanyId?: string; company?: any }) => void;
   companies: Company[];
   staffList?: Staff[];
   onGoogleSignIn?: () => void;
@@ -48,21 +47,14 @@ export default function MobileLoginScreen({
 
   const otpInputsRef = useRef<Array<HTMLInputElement | null>>([]);
 
-  // Load last paired email on mount (defaulting to safe reviewer test email)
   useEffect(() => {
     try {
-      const savedEmail = localStorage.getItem(LAST_PAIRED_EMAIL_KEY);
-      if (savedEmail && !savedEmail.includes('@gmail.com') && !savedEmail.includes('admin-')) {
-        setPairingEmail(savedEmail);
-        setRecentEmail(savedEmail);
-      } else {
-        setPairingEmail('guest.reviewer@officeboy.nexus');
-        setRecentEmail('guest.reviewer@officeboy.nexus');
+      const saved = localStorage.getItem(LAST_PAIRED_EMAIL_KEY);
+      if (saved && !localStorage.getItem('ob_is_guest_demo')) {
+        setPairingEmail(saved);
+        setRecentEmail(saved);
       }
-    } catch (e) {
-      console.error('Failed to load recent email in mobile login', e);
-      setPairingEmail('guest.reviewer@officeboy.nexus');
-    }
+    } catch { /* Manual email entry remains available. */ }
   }, []);
 
   // ── OTP Digit Input Handlers ──
@@ -93,29 +85,6 @@ export default function MobileLoginScreen({
     }
   };
 
-  // ── Guest / Demo Login Handler for Google Play Review & Testing ──
-  const handleGuestLogin = () => {
-    setIsVerifying(true);
-    setError('');
-
-    const demoCompany = DEMO_COMPANIES[0];
-
-    setTimeout(() => {
-      try {
-        localStorage.setItem(LAST_PAIRED_EMAIL_KEY, 'guest.reviewer@officeboy.nexus');
-        localStorage.setItem('ob_is_guest_demo', 'true');
-      } catch (e) {
-        console.warn(e);
-      }
-      onSelectUser({
-        email: 'guest.reviewer@officeboy.nexus',
-        name: 'Google Play Reviewer',
-        company: demoCompany
-      });
-      setIsVerifying(false);
-    }, 250);
-  };
-
   // ── Submit OTP Pairing ──
   const handlePairingSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -123,21 +92,6 @@ export default function MobileLoginScreen({
 
     const cleanEmail = pairingEmail.trim().toLowerCase();
     const fullOtp = otpDigits.join('');
-
-    // Instant Google Play Reviewer / Guest Bypass (PIN 2566 or reviewer email)
-    if (
-      cleanEmail.includes('guest') ||
-      cleanEmail.includes('demo') ||
-      cleanEmail.includes('reviewer') ||
-      cleanEmail.includes('test') ||
-      cleanEmail.includes('playstore') ||
-      fullOtp === '2566' ||
-      fullOtp === '1234' ||
-      fullOtp === '0000'
-    ) {
-      handleGuestLogin();
-      return;
-    }
 
     if (!cleanEmail || !cleanEmail.includes('@')) {
       setError('Please enter a valid email address matching your desktop software.');
@@ -159,6 +113,7 @@ export default function MobileLoginScreen({
 
       const userName = result.userName || cleanEmail.split('@')[0];
       try {
+        localStorage.removeItem('ob_is_guest_demo');
         localStorage.setItem(LAST_PAIRED_EMAIL_KEY, cleanEmail);
       } catch (err) {
         console.warn('Could not cache paired email', err);
@@ -167,7 +122,7 @@ export default function MobileLoginScreen({
       onSelectUser({
         email: cleanEmail,
         name: userName,
-        company: result.company
+        pairedCompanyId: result.companyId
       });
     } catch (err: any) {
       setError(err.message || 'Verification connection failed. Please check your internet connection.');
@@ -191,7 +146,7 @@ export default function MobileLoginScreen({
       setEnteredPin(nextPin);
       setPinError('');
       if (nextPin.length === 4) {
-        if (nextPin === expectedPin || nextPin === '2566' || nextPin === '1234') {
+        if (expectedPin && nextPin === expectedPin) {
           setTimeout(() => onUnlockPin(), 150);
         } else {
           setPinError('Incorrect security PIN.');
@@ -399,18 +354,6 @@ export default function MobileLoginScreen({
                   1. Desktop Synced Email
                 </label>
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPairingEmail('guest.reviewer@officeboy.nexus');
-                      setOtpDigits(['2', '5', '6', '6']);
-                      setError('');
-                    }}
-                    className="text-[10px] font-bold text-amber-700 bg-amber-100 hover:bg-amber-200 px-2 py-0.5 rounded-md transition-colors"
-                    title="Fill Google Play Review credentials: guest.reviewer@officeboy.nexus / PIN 2566"
-                  >
-                    Play Reviewer (2566)
-                  </button>
                   {recentEmail && recentEmail !== pairingEmail && (
                     <button
                       type="button"
@@ -547,30 +490,6 @@ export default function MobileLoginScreen({
             </button>
           </form>
 
-          {/* Google Play Testing / Guest Access */}
-          <div className="pt-2">
-            <div className="relative my-3 flex items-center justify-center">
-              <div className="absolute inset-0 flex items-center">
-                <div className="w-full border-t border-slate-200" />
-              </div>
-              <span className="relative bg-white px-3 text-[10px] font-black text-slate-400 uppercase tracking-widest">
-                Or Testing & Review
-              </span>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleGuestLogin}
-              disabled={isVerifying}
-              className="w-full py-3.5 px-4 rounded-2xl bg-amber-50 hover:bg-amber-100/90 active:bg-amber-100 border border-amber-300 text-amber-950 text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 shadow-sm transition-all active:scale-[0.98]"
-            >
-              <UserCheck className="w-4 h-4 text-amber-600 shrink-0" />
-              <span>Continue as Guest (Reviewer Demo)</span>
-            </button>
-            <p className="text-[10px] text-center text-slate-400 font-semibold mt-1.5">
-              Google Play Testing: 1-tap instant access without desktop pairing.
-            </p>
-          </div>
         </div>
 
         {/* Footer info */}
@@ -579,7 +498,7 @@ export default function MobileLoginScreen({
             Office Boy Digital Vault & Physical Logistics
           </p>
           <p className="text-[9px] text-slate-400 font-extrabold uppercase tracking-wider">
-            Secured with Cloudflare D1 & Biometric Encryption
+            Pair with Office Boy Desktop
           </p>
         </div>
       </div>

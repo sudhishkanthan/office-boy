@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   selectFile: () => ipcRenderer.invoke('select-file'),
   openFile: (payload) => ipcRenderer.invoke('open-file', payload),
   loadAppData: () => ipcRenderer.invoke('load-app-data'),
+  backupCheckpoint: (reason) => ipcRenderer.invoke('backup-checkpoint', reason),
   saveAppData: (data) => ipcRenderer.invoke('save-app-data', data),
   loadCredentials: () => ipcRenderer.invoke('load-credentials'),
   saveCredentials: (data) => ipcRenderer.invoke('save-credentials', data),

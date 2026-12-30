@@ -1,3 +1,10 @@
+import { companyModules, keepPendingModules, updateModules } from './lib/companyModules';
+import WorkspaceTools from './components/WorkspaceTools';
+import { taskChanges, type RemovedTask } from './services/taskOperations';
+import { readDeadlines,deadlinePrefix } from './lib/workspaceBackup';
+import { startAttendance,closeAttendance } from './lib/business';
+import { validateWorkflowTransition, statusProgress } from './lib/workflow';
+import { createCompanyReader, collections, mayOpen, scoped, replaceScoped } from './lib/companySync';
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
@@ -16,7 +23,6 @@ import Documents from './components/Documents';
 import CompanyManagement from './components/CompanyManagement';
 import TaskDetail from './components/TaskDetail';
 import WorkflowBuilder from './components/WorkflowBuilder';
-import { validateWorkflowTransition } from './lib/workflow';
 import { SplashScreen } from './components/SplashScreen';
 import { cn } from './lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
@@ -30,20 +36,22 @@ import {
   onAuthStateChanged, signInWithPopup, signInWithRedirect, getRedirectResult, signOut, GoogleAuthProvider
 } from 'firebase/auth';
 import {
-  isSupabaseInitialized,
+  isD1Initialized,
   saveDoc,
   deleteDoc,
   fetchDoc,
   fetchDocs,
   mergeAndSaveDoc,
-  supabase,
   addSyncListener,
-  setSupabaseAuthHeaders,
-  flushSyncQueue,
   SyncStatus
-} from './lib/supabase';
-import { saveD1Config } from './lib/cloudflareD1';
+} from './lib/cloudflareD1';
+import { readSharedCredentials } from './services/sharedCredentials';
+import { readDirectory } from './services/databaseService';
+import { DEFAULT_STAFF_PERMISSIONS, ensurePermissions } from './services/permissionService';
+import { changes, stableRows } from './services/syncService';
+import { executeD1Query, isDocPendingSync, getQueue, prepareSnapshot, requireSynced, syncRevision, saveD1Config } from './lib/cloudflareD1';
 import { generateDummyTestingData, DEMO_COMPANIES } from './mockData';
+import { headerResults, searchScope, type SearchTarget } from './lib/recordSearch';
 import { CommandPalette } from './components/ui/CommandPalette';
 import FirebaseConfigModal from './components/ui/FirebaseConfigModal';
 import PinUnlockScreen from './components/ui/PinUnlockScreen';
@@ -64,7 +72,7 @@ import { getValidGoogleToken } from './lib/googleDrive';
 import SubscriptionPortal from './components/ui/SubscriptionPortal';
 import SuperAdminPortal from './components/ui/SuperAdminPortal';
 import { authService } from './services/licensing/authService';
-import { adminService } from './services/licensing/adminService';
+import { reviewer, normalize } from './services/licensing/policy';
 import { licenseService } from './services/licensing/licenseService';
 import { paymentService } from './services/licensing/paymentService';
 import { UserSubscriptionInfo } from './services/licensing/types';
@@ -88,6 +96,7 @@ declare global {
       close: () => void;
       selectFile: () => Promise<string | null>;
       openFile: (payload: { filePath: string; googleDriveFileId?: string; googleAccessToken?: string } | string) => Promise<{ success: boolean; error?: string }>;
+      backupCheckpoint: (reason: 'reset' | 'delete') => Promise<boolean>;
       loadAppData: () => Promise<{ success: boolean; data?: any; error?: string }>;
       saveAppData: (data: any) => Promise<{ success: boolean; error?: string }>;
       loadCredentials: () => Promise<{ success: boolean; data?: any; error?: string }>;
@@ -128,9 +137,7 @@ declare global {
   }
 }
 import {
-  mockUsers, mockStaff, mockClients, mockTasks,
-  mockInvoices, mockTransactions, mockAttendance, mockDailyReports,
-  mockDocuments
+  mockUsers, mockStaff
 } from './mockData';
 import { User, UserRole, Client, Task, Invoice, Transaction, Company, AppDocument, Staff, DailyReport, Attendance, TimesheetEntry, Workflow, PayrollRecord } from './types/task';
 import { buildWorkdeskState, getTodayAttendance, getTodayDateString, isInappropriateContent } from './lib/workdesk';
@@ -157,23 +164,6 @@ const getProfilePhoto = (u: any) => {
   const charSum = username.split('').reduce((sum: number, char: string) => sum + char.charCodeAt(0), 0);
   const seed = ANIME_AVATARS[charSum % ANIME_AVATARS.length];
   return seed;
-};
-
-const DEFAULT_STAFF_PERMISSIONS = {
-  dashboard: true,
-  tasks: true,
-  calendar: true,
-  clients: false,
-  billing: false,
-  documents: true,
-  team: true
-};
-
-const ensurePermissions = (list: Staff[]): Staff[] => {
-  return list.map(s => ({
-    ...s,
-    permissions: s.permissions || { ...DEFAULT_STAFF_PERMISSIONS }
-  }));
 };
 
 const playNotificationSound = () => {
@@ -221,51 +211,9 @@ export default function App() {
       document.documentElement.classList.remove('dark');
     }
 
-    if (!isSupabaseInitialized()) {
+    if (!isD1Initialized()) {
       console.warn("[Database Status] Cloudflare D1 database is NOT initialized. The app is running in offline mode.");
-    } else {
-      console.log("[Database Status] Cloudflare D1 database client initialized. Ready for sync.");
     }
-    const syncSharedCredentials = async () => {
-      if (window.electronAPI?.loadCredentials) {
-        try {
-          const res = await window.electronAPI.loadCredentials();
-          const currentFb = localStorage.getItem('firebase-config');
-          const currentD1 = localStorage.getItem('cloudflare-d1-config');
-
-          if (res && res.success && res.data) {
-            const { firebaseConfig, d1Config, supabaseConfig } = res.data;
-            const targetD1 = d1Config || supabaseConfig;
-            if (firebaseConfig) {
-              const fbStr = JSON.stringify(firebaseConfig);
-              if (currentFb !== fbStr) {
-                localStorage.setItem('firebase-config', fbStr);
-              }
-            }
-            if (targetD1) {
-              const d1Str = JSON.stringify(targetD1);
-              if (currentD1 !== d1Str) {
-                localStorage.setItem('cloudflare-d1-config', d1Str);
-              }
-            }
-          } else if (res && res.success && !res.data) {
-            // Shared store is empty, but we have credentials locally. Migrate them.
-            if (currentFb && currentD1 && window.electronAPI.saveCredentials) {
-              try {
-                console.log("Migrating existing local Cloudflare D1 credentials to shared credentials.json store...");
-                await window.electronAPI.saveCredentials({
-                  firebaseConfig: JSON.parse(currentFb),
-                  d1Config: JSON.parse(currentD1)
-                });
-              } catch (e) {}
-            }
-          }
-        } catch (e) {
-          console.error("Error syncing shared credentials:", e);
-        }
-      }
-    };
-    syncSharedCredentials();
   }, []);
 
   useEffect(() => {
@@ -299,19 +247,13 @@ export default function App() {
     localStorage.setItem('app-layout-mode', mode);
   };
   const [isCompanyDropdownOpen, setIsCompanyDropdownOpen] = useState(false);
+  const [searchTarget, setSearchTarget] = useState<SearchTarget | null>(null);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   const [globalSearchQuery, setGlobalSearchQuery] = useState('');
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
-
-  // Dynamically inject user headers for Supabase RLS database policies
-  useEffect(() => {
-    if (user) {
-      setSupabaseAuthHeaders(user.id, user.role, user.companyId || null, user.email || null);
-    } else {
-      setSupabaseAuthHeaders(null, null, null, null);
-    }
-  }, [user]);
 
   const saveSessionToSharedStore = async (userId: string | null, userObj: any | null, pin: string | null) => {
     if (window.electronAPI?.loadCredentials && window.electronAPI?.saveCredentials) {
@@ -328,7 +270,6 @@ export default function App() {
           };
         }
         await window.electronAPI.saveCredentials(currentData);
-        console.log("Session saved to credentials.json successfully.");
       } catch (e) {
         console.error("Error saving session to shared store:", e);
       }
@@ -360,22 +301,36 @@ export default function App() {
   const [realtimeStatus, setRealtimeStatus] = useState<'connected' | 'disconnected' | 'connecting' | 'error'>('connecting');
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('online');
   const [syncQueueSize, setSyncQueueSize] = useState(0);
-  const [companies, setCompaniesState] = useState<Company[]>([]);
+  const [allCompanies, setCompaniesState] = useState<Company[]>([]);
+  const companies = React.useMemo(() => user
+    ? allCompanies.filter(company => mayOpen(user, company))
+    : allCompanies, [allCompanies, user]);
 
   // Notification and Calendar UI state
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [isCalendarOpen, setIsCalendarOpen] = useState(false);
   const [calendarDrawerTab, setCalendarDrawerTab] = useState<'tasks' | 'compliance'>('tasks');
   const [currentCalDate, setCurrentCalDate] = useState<Date>(new Date());
-  const [selectedCalDay, setSelectedCalDay] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [selectedCalDay, setSelectedCalDay] = useState<string>(getTodayDateString());
   const [autoOpenDocTaskId, setAutoOpenDocTaskId] = useState<string | null>(null);
   const [autoOpenDocClientId, setAutoOpenDocClientId] = useState<string | null>(null);
   const [activeCompanyId, setActiveCompanyId] = useState<string>('');
-  const [staffList, setStaffListState] = useState<Staff[]>([]);
-  const [attendance, setAttendanceState] = useState<Attendance[]>([]);
-  const [reports, setReportsState] = useState<DailyReport[]>([]);
-  const [timesheets, setTimesheetsState] = useState<TimesheetEntry[]>([]);
-  const [payroll, setPayrollState] = useState<PayrollRecord[]>([]);
+  const [allStaffList, setStaffListState] = useState<Staff[]>([]);
+  const [allAttendance, setAttendanceState] = useState<Attendance[]>([]);
+  const [allReports, setReportsState] = useState<DailyReport[]>([]);
+  const [allTimesheets, setTimesheetsState] = useState<TimesheetEntry[]>([]);
+  const [allPayroll, setPayrollState] = useState<PayrollRecord[]>([]);
+  const selectedCompany = companies.find(c => c.id === activeCompanyId) ||
+    DEMO_COMPANIES.find(c => c.id === activeCompanyId && user?.companyId === c.id);
+  const allowed = mayOpen(user, selectedCompany);
+  const modules = companyModules(selectedCompany);
+  const scopeId = allowed ? activeCompanyId : '';
+  const readCompany = React.useMemo(() => createCompanyReader(), [user?.id]);
+  const staffList = React.useMemo(() => !user ? allStaffList : scoped(allStaffList, scopeId), [allStaffList, scopeId, user]);
+  const attendance = React.useMemo(() => scoped(allAttendance, scopeId), [allAttendance, scopeId, user]);
+  const reports = React.useMemo(() => scoped(allReports, scopeId), [allReports, scopeId, user]);
+  const timesheets = React.useMemo(() => scoped(allTimesheets, scopeId), [allTimesheets, scopeId, user]);
+  const payroll = React.useMemo(() => scoped(allPayroll, scopeId), [allPayroll, scopeId, user]);
   const [firebaseConfigOpen, setFirebaseConfigOpen] = useState(false);
 
   // Profile settings dropdown & modal states
@@ -395,6 +350,7 @@ export default function App() {
 
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.isComposing || !user || document.querySelector('[role="alertdialog"]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setIsCommandPaletteOpen(prev => !prev);
@@ -402,7 +358,15 @@ export default function App() {
     };
     window.addEventListener('keydown', handleGlobalKeyDown);
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, []);
+  }, [user]);
+
+  useEffect(() => {
+    setSearchTarget(null);
+    setBillingFilterQuery('');
+    setGlobalSearchQuery('');
+    setIsSearchOpen(false);
+    setIsCommandPaletteOpen(false);
+  }, [scopeId, user?.id]);
 
   // PIN lock and custom login tab states
   const [pinUser, setPinUser] = useState<User | null>(() => {
@@ -431,10 +395,11 @@ export default function App() {
     transactions: Transaction[];
     documents: AppDocument[];
     workflows?: Workflow[];
+    removedTasks?: RemovedTask[];
   }>>({});
 
   // Dynamic getters for current active company's data
-  const activeData = companyData[activeCompanyId] || {
+  const activeData = (allowed && companyData[activeCompanyId]) || {
     clients: [],
     tasks: [],
     invoices: [],
@@ -450,37 +415,33 @@ export default function App() {
   const documents = activeData.documents;
   const workflows = activeData.workflows || [];
 
-  const syncToFirestore = async <T extends { id: string }>(
+  const syncCollection = async <T extends { id: string }>(
     colName: string,
     currentList: T[],
     nextList: T[],
     companyId: string
   ) => {
-    if (!isSupabaseInitialized() || !companyId || !dbLoaded || companyId.includes('demo') || companyId.includes('guest')) return;
+    if (!allowed || companyId !== scopeId || !isD1Initialized() || !companyId || !dbLoaded || companyId.includes('demo') || companyId.includes('guest')) return;
 
     // Find new/updated items
-    for (const item of nextList) {
-      const currentItem = currentList.find(c => c.id === item.id);
-      if (!currentItem || JSON.stringify(currentItem) !== JSON.stringify(item)) {
-        try {
-          await saveDoc(colName, item.id, {
-            ...item,
-            companyId
-          }, companyId);
-        } catch (e) {
-          console.error(`Error saving ${colName} document to Supabase:`, e);
-        }
+    const delta = changes(currentList, nextList);
+    for (const item of delta.writes) {
+      try {
+        await saveDoc(colName, item.id, {
+          ...item,
+          companyId
+        }, companyId);
+      } catch (e) {
+        console.error(`Error saving ${colName} document to Cloudflare D1:`, e);
       }
     }
 
     // Find deleted items
-    for (const item of currentList) {
-      if (!nextList.some(n => n.id === item.id)) {
-        try {
-          await deleteDoc(colName, item.id);
-        } catch (e) {
-          console.error(`Error deleting ${colName} document from Supabase:`, e);
-        }
+    for (const item of delta.deletes) {
+      try {
+        await deleteDoc(colName, item.id, companyId);
+      } catch (e) {
+        console.error(`Error deleting ${colName} document from Cloudflare D1:`, e);
       }
     }
   };
@@ -504,8 +465,9 @@ export default function App() {
     payrollRef.current = payroll;
   }, [companyData, companies, staffList, attendance, reports, timesheets, payroll]);
 
-  // Custom setters to write updates to Firestore in real-time
-  const setClients = (update: React.SetStateAction<Client[]>) => {
+  // Custom setters to write updates to D1 in real-time
+  const setClients = (update: React.SetStateAction<Client[]>, createFolders = true) => {
+    if (!allowed) return;
     const targetCompId = activeCompanyId || user?.companyId || '';
     const current = (companyDataRef.current[targetCompId] || { clients: [] }).clients || [];
     const nextClients = typeof update === 'function' ? (update as Function)(current) : update;
@@ -515,11 +477,12 @@ export default function App() {
         [targetCompId]: { ...(prev[targetCompId] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [] }), clients: nextClients }
       }));
     }
-    syncToFirestore('clients', current, nextClients, targetCompId);
+    syncCollection('clients', current, nextClients, targetCompId);
 
     // Proactively create client folder in Google Drive
-    const newClients = nextClients.filter(nc => !current.some(c => c.id === nc.id));
-    if (newClients.length > 0) {
+    const existingIds = new Set(current.map(c => c.id));
+    const newClients = nextClients.filter((nc: Client) => !existingIds.has(nc.id));
+    if (createFolders && newClients.length > 0) {
       newClients.forEach(async (newClient) => {
         try {
           const googleAccessToken = await getValidGoogleToken();
@@ -537,19 +500,34 @@ export default function App() {
   };
 
   const setTasks = (update: React.SetStateAction<Task[]>) => {
+    if (!allowed) return;
     const targetCompId = activeCompanyId || user?.companyId || '';
     const current = (companyDataRef.current[targetCompId] || { tasks: [] }).tasks || [];
-    const nextTasks = typeof update === 'function' ? (update as Function)(current) : update;
+    if (!user) return;
+    const proposed = typeof update === 'function' ? update(current) : update;
+    if (window.location.hash.startsWith('#floating-') && proposed.length < current.length) {
+      alert('Delete tasks in the main window so the Recycle Bin can save them.');
+      return;
+    }
+    let change: ReturnType<typeof taskChanges>;
+    try {
+      change = taskChanges(current, proposed, companyDataRef.current[targetCompId]?.removedTasks || [], user);
+    } catch (error) {
+      alert(String(error));
+      return;
+    }
+    const nextTasks = change.tasks;
     if (targetCompId) {
       setCompanyData(prev => ({
         ...prev,
-        [targetCompId]: { ...(prev[targetCompId] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [] }), tasks: nextTasks }
+        [targetCompId]: { ...(prev[targetCompId] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [] }), tasks: nextTasks, removedTasks: change.bin }
       }));
     }
-    syncToFirestore('tasks', current, nextTasks, targetCompId);
+    syncCollection('tasks', current, nextTasks, targetCompId);
 
     // Proactively create task folder hierarchy in Google Drive
-    const newTasks = nextTasks.filter(nt => !current.some(t => t.id === nt.id));
+    const existingIds = new Set(current.map(t => t.id));
+    const newTasks = nextTasks.filter((nt: Task) => !existingIds.has(nt.id));
     if (newTasks.length > 0) {
       const clientsList = companyDataRef.current[targetCompId]?.clients || [];
       newTasks.forEach(async (task) => {
@@ -572,6 +550,7 @@ export default function App() {
   };
 
   const setInvoices = (update: React.SetStateAction<Invoice[]>) => {
+    if (!allowed) return;
     const targetCompId = activeCompanyId || user?.companyId || '';
     const current = (companyDataRef.current[targetCompId] || { invoices: [] }).invoices || [];
     const nextInvoices = typeof update === 'function' ? (update as Function)(current) : update;
@@ -581,10 +560,11 @@ export default function App() {
         [targetCompId]: { ...(prev[targetCompId] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [] }), invoices: nextInvoices }
       }));
     }
-    syncToFirestore('invoices', current, nextInvoices, targetCompId);
+    syncCollection('invoices', current, nextInvoices, targetCompId);
   };
 
   const setTransactions = (update: React.SetStateAction<Transaction[]>) => {
+    if (!allowed) return;
     const targetCompId = activeCompanyId || user?.companyId || '';
     const current = (companyDataRef.current[targetCompId] || { transactions: [] }).transactions || [];
     const nextTransactions = typeof update === 'function' ? (update as Function)(current) : update;
@@ -594,10 +574,11 @@ export default function App() {
         [targetCompId]: { ...(prev[targetCompId] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [] }), transactions: nextTransactions }
       }));
     }
-    syncToFirestore('transactions', current, nextTransactions, targetCompId);
+    syncCollection('transactions', current, nextTransactions, targetCompId);
   };
 
   const setDocuments = (update: React.SetStateAction<AppDocument[]>) => {
+    if (!allowed) return;
     const targetCompId = activeCompanyId || user?.companyId || companiesRef.current[0]?.id || 'my-company';
     const current = (companyDataRef.current[targetCompId] || { documents: [] }).documents || [];
     const nextDocuments = typeof update === 'function' ? (update as Function)(current) : update;
@@ -607,10 +588,11 @@ export default function App() {
         [targetCompId]: { ...(prev[targetCompId] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [], workflows: [] }), documents: nextDocuments }
       }));
     }
-    syncToFirestore('documents', current, nextDocuments, targetCompId);
+    syncCollection('documents', current, nextDocuments, targetCompId);
   };
 
   const setWorkflows = (update: React.SetStateAction<Workflow[]>) => {
+    if (!allowed) return;
     const targetCompId = activeCompanyId || user?.companyId || '';
     const current = (companyDataRef.current[targetCompId] || { workflows: [] }).workflows || [];
     const nextWorkflows = typeof update === 'function' ? (update as Function)(current) : update;
@@ -620,33 +602,30 @@ export default function App() {
         [targetCompId]: { ...(prev[targetCompId] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [], workflows: [] }), workflows: nextWorkflows }
       }));
     }
-    syncToFirestore('workflows', current, nextWorkflows, targetCompId);
+    syncCollection('workflows', current, nextWorkflows, targetCompId);
   };
 
   const setCompanies = (update: React.SetStateAction<Company[]>) => {
     const current = companiesRef.current;
     const nextCompanies = typeof update === 'function' ? (update as Function)(current) : update;
-    setCompaniesState(nextCompanies);
+    setCompaniesState(prev => [...prev.filter(c => !current.some(item => item.id === c.id) &&
+      !nextCompanies.some((item: Company) => item.id === c.id)), ...nextCompanies]);
 
-    if (isSupabaseInitialized() && dbLoaded) {
+    if (isD1Initialized() && dbLoaded) {
       (async () => {
-        for (const item of nextCompanies) {
-          const currentItem = current.find(c => c.id === item.id);
-          if (!currentItem || JSON.stringify(currentItem) !== JSON.stringify(item)) {
-            try {
-              await mergeAndSaveDoc("companies", item.id, item);
-            } catch (e) {
-              console.error("Error saving company document to Supabase:", e);
-            }
+        const delta = changes(current, nextCompanies);
+        for (const item of delta.writes) {
+          try {
+            await mergeAndSaveDoc("companies", item.id, item);
+          } catch (e) {
+            console.error("Error saving company document to Cloudflare D1:", e);
           }
         }
-        for (const item of current) {
-          if (!nextCompanies.some(n => n.id === item.id)) {
-            try {
-              await deleteDoc("companies", item.id);
-            } catch (e) {
-              console.error("Error deleting company document from Supabase:", e);
-            }
+        for (const item of delta.deletes) {
+          try {
+            await deleteDoc("companies", item.id);
+          } catch (e) {
+            console.error("Error deleting company document from Cloudflare D1:", e);
           }
         }
       })();
@@ -654,33 +633,30 @@ export default function App() {
   };
 
   const setStaffList = (update: React.SetStateAction<Staff[]>) => {
+    if (user && !allowed) return;
     const current = staffListRef.current;
     const nextList = typeof update === 'function' ? (update as Function)(current) : update;
-    setStaffListState(nextList);
+    setStaffListState(prev => !user ? nextList : replaceScoped(prev, scopeId, nextList));
 
-    if (isSupabaseInitialized() && dbLoaded) {
+    if (isD1Initialized() && dbLoaded) {
       (async () => {
-        for (const item of nextList) {
-          const currentItem = current.find(c => c.id === item.id);
-          if (!currentItem || JSON.stringify(currentItem) !== JSON.stringify(item)) {
-            const compId = item.companyId || activeCompanyId || user?.companyId || '';
-            try {
-              await mergeAndSaveDoc("staff", item.id, {
-                ...item,
-                companyId: compId
-              }, compId);
-            } catch (e) {
-              console.error("Error saving staff document to Supabase:", e);
-            }
+        const delta = changes(current, nextList);
+        for (const item of delta.writes) {
+          const compId = item.companyId || activeCompanyId || user?.companyId || '';
+          try {
+            await mergeAndSaveDoc("staff", item.id, {
+              ...item,
+              companyId: compId
+            }, compId);
+          } catch (e) {
+            console.error("Error saving staff document to Cloudflare D1:", e);
           }
         }
-        for (const item of current) {
-          if (!nextList.some(n => n.id === item.id)) {
-            try {
-              await deleteDoc("staff", item.id);
-            } catch (e) {
-              console.error("Error deleting staff document from Supabase:", e);
-            }
+        for (const item of delta.deletes) {
+          try {
+            await deleteDoc("staff", item.id, item.companyId || activeCompanyId);
+          } catch (e) {
+            console.error("Error deleting staff document from Cloudflare D1:", e);
           }
         }
       })();
@@ -690,34 +666,27 @@ export default function App() {
   const setAttendance = (update: React.SetStateAction<Attendance[]>) => {
     const current = attendanceRef.current;
     const nextList = typeof update === 'function' ? (update as Function)(current) : update;
-    setAttendanceState(nextList);
-    syncToFirestore('attendance', current, nextList, activeCompanyId || user?.companyId || '');
+    setAttendanceState(prev => replaceScoped(prev, scopeId, nextList));
+    syncCollection('attendance', current, nextList, activeCompanyId || user?.companyId || '');
   };
 
   const setPayroll = (update: React.SetStateAction<PayrollRecord[]>) => {
+    if (!modules.payroll || !allowed) return;
     const current = payrollRef.current;
     const nextList = typeof update === 'function' ? (update as Function)(current) : update;
-    setPayrollState(nextList);
-    syncToFirestore('payroll', current, nextList, activeCompanyId || user?.companyId || '');
+    setPayrollState(prev => replaceScoped(prev, scopeId, nextList));
+    syncCollection('payroll', current, nextList, activeCompanyId || user?.companyId || '');
   };
 
   const handleWorkdeskPunch = (action: 'in' | 'out') => {
     if (!user) return;
-    const today = getTodayDateString();
     const existing = getTodayAttendance(attendanceRef.current, user.id);
     const compId = activeCompanyId || user.companyId || '';
 
     if (action === 'in') {
-      if (existing && !existing.checkOutTime) return;
-      const newEntry: Attendance = {
-        id: existing?.id || `att-${Date.now()}`,
-        staffId: user.id,
-        date: today,
-        status: 'Present',
-        checkInTime: new Date().toISOString(),
-        checkOutTime: undefined,
-        companyId: compId
-      };
+      if (existing?.status === 'Absent') return alert('Ask your administrator to correct the absence before punching in.');
+      if (existing?.checkInTime && !existing.checkOutTime) return;
+      const newEntry = startAttendance(existing,user.id,compId);
       if (existing) {
         setAttendance(attendanceRef.current.map(a => (a.id === existing.id ? newEntry : a)));
       } else {
@@ -727,21 +696,11 @@ export default function App() {
     }
 
     if (!existing || existing.checkOutTime) return;
-    const checkOutDate = new Date();
-    const updated: Attendance = {
-      ...existing,
-      checkOutTime: checkOutDate.toISOString(),
-      companyId: compId
-    };
-    setAttendance(attendanceRef.current.map(a => (a.id === existing.id ? updated : a)));
-
-    // Automatically set/update timesheet entries
-    const checkIn = new Date(existing.checkInTime || checkOutDate);
-    let elapsedHours = Number(((checkOutDate.getTime() - checkIn.getTime()) / (1000 * 60 * 60)).toFixed(2));
-    if (elapsedHours < 0.1) {
-      elapsedHours = 0.1; // Enforce minimum of 0.1h so it's captured in history
-    }
-    const todayStr = today;
+    const result = closeAttendance(existing);
+    if (!result) return;
+    const elapsedHours = result.hours;
+    const todayStr = existing.date;
+    setAttendance(attendanceRef.current.map(a => a.id === existing.id ? result.updated : a));
 
     // Find only the auto-generated timesheet for today to avoid overwriting manual logs
     const existingTimesheet = timesheetsRef.current.find(t =>
@@ -781,15 +740,15 @@ export default function App() {
   const setReports = (update: React.SetStateAction<DailyReport[]>) => {
     const current = reportsRef.current;
     const nextList = typeof update === 'function' ? (update as Function)(current) : update;
-    setReportsState(nextList);
-    syncToFirestore('reports', current, nextList, activeCompanyId || user?.companyId || '');
+    setReportsState(prev => replaceScoped(prev, scopeId, nextList));
+    syncCollection('reports', current, nextList, activeCompanyId || user?.companyId || '');
   };
 
   const setTimesheets = (update: React.SetStateAction<TimesheetEntry[]>) => {
     const current = timesheetsRef.current;
     const nextList = typeof update === 'function' ? (update as Function)(current) : update;
-    setTimesheetsState(nextList);
-    syncToFirestore('timesheets', current, nextList, activeCompanyId || user?.companyId || '');
+    setTimesheetsState(prev => replaceScoped(prev, scopeId, nextList));
+    syncCollection('timesheets', current, nextList, activeCompanyId || user?.companyId || '');
   };
 
   const [clearedNotificationIds, setClearedNotificationIds] = useState<string[]>(() => {
@@ -826,7 +785,7 @@ export default function App() {
       timestamp: string;
     }> = [];
 
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getTodayDateString();
 
     // Get all tasks across all companies
     Object.keys(companyData).forEach(companyId => {
@@ -1016,7 +975,7 @@ export default function App() {
       isToday: boolean;
     }> = [];
 
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getTodayDateString();
 
     // Leading days from previous month
     for (let i = firstDayIndex - 1; i >= 0; i--) {
@@ -1088,28 +1047,22 @@ export default function App() {
     }
   }, [selectedCalDay]);
 
+  const [deadlineVersion, setDeadlineVersion] = useState(0);
+  useEffect(() => {
+    const changed = () => setDeadlineVersion(value=>value+1);
+    window.addEventListener('office-boy-deadlines',changed);
+    return () => window.removeEventListener('office-boy-deadlines',changed);
+  }, []);
+
   // Load data from disk & localStorage on mount
   useEffect(() => {
     const loadData = async () => {
       let loadedData: any = null;
 
-      // Pre-configure Supabase headers if there is a cached user session to ensure startup fetches pass RLS
-      try {
-        const rememberedUserRaw = localStorage.getItem('remembered-user');
-        if (rememberedUserRaw) {
-          const parsed = JSON.parse(rememberedUserRaw);
-          if (parsed && parsed.id && parsed.role) {
-            setSupabaseAuthHeaders(parsed.id, parsed.role, parsed.companyId || null, parsed.email || null);
-          }
-        }
-      } catch (e) {
-        console.error("Failed to pre-configure Supabase headers on startup:", e);
-      }
-
       // 1. Try to load credentials & database from Electron
       if (window.electronAPI) {
         try {
-          const credsRes = await window.electronAPI.loadCredentials();
+          const credsRes = await readSharedCredentials();
           if (credsRes && credsRes.success && credsRes.data) {
             const d1 = credsRes.data.d1Config || credsRes.data.cloudflareD1Config;
             if (d1 && ((d1.accountId && d1.databaseId && d1.apiToken) || d1.workerUrl)) {
@@ -1122,12 +1075,18 @@ export default function App() {
 
         try {
           const res = await window.electronAPI.loadAppData();
-          if (res && res.success && res.data) {
+          if (!res?.success) throw Error(res?.error || 'Desktop storage unavailable');
+          if (res.data) {
             loadedData = res.data;
-            console.log("Successfully loaded database from Electron storage");
+            if (!window.location.hash.startsWith('#floating-')) {
+              for (const [id,events] of Object.entries(res.data.deadlines || {}))
+                localStorage.setItem(deadlinePrefix+id,JSON.stringify(events));
+            }
           }
         } catch (err) {
           console.error("Error loading app data from Electron:", err);
+          alert('Desktop data could not be read. Automatic saves are paused to protect your records.');
+          return;
         }
       }
 
@@ -1137,10 +1096,17 @@ export default function App() {
           const localRaw = localStorage.getItem('office-boy-data');
           if (localRaw) {
             loadedData = JSON.parse(localRaw);
-            console.log("Successfully loaded database from LocalStorage fallback");
+            if (!Array.isArray(loadedData?.companies) || !loadedData.companyData)
+              throw Error('Invalid cached workspace');
+            if (window.electronAPI && !window.location.hash.startsWith('#floating-')) {
+              const result = await window.electronAPI.saveAppData({...loadedData,deadlines:readDeadlines(loadedData.companies)});
+              if (!result.success) throw Error(result.error);
+            }
           }
         } catch (err) {
           console.error("Error loading app data from LocalStorage:", err);
+          alert('Local data could not be read. Automatic saves are paused to protect your records.');
+          return;
         }
       }
 
@@ -1164,6 +1130,13 @@ export default function App() {
           setCompanyData({});
         }
 
+        // Bind old untagged records only if the local file has one possible owner.
+        if (loadedData.companies?.length === 1) {
+          for (const field of ['staffList','attendance','reports','timesheets','payroll']) {
+            loadedData[field] = loadedData[field]?.map((row: any) =>
+              row.companyId ? row : { ...row, companyId: loadedData.companies[0].id });
+          }
+        }
         if (loadedData.staffList && loadedData.staffList.length > 0) {
           setStaffListState(ensurePermissions(loadedData.staffList));
         } else {
@@ -1196,13 +1169,11 @@ export default function App() {
         setUsedKeys([]);
       }
 
-      // 4. Fetch latest online data from Supabase if initialized to ensure up-to-date session/PIN checks
-      if (isSupabaseInitialized()) {
+      // 4. Fetch latest online data from Cloudflare D1 if initialized to ensure up-to-date session/PIN checks
+      if (isD1Initialized()) {
         try {
-          const [dbCompanies, dbStaff] = await Promise.all([
-            fetchDocs('companies'),
-            fetchDocs('staff')
-          ]);
+          const [directory, dbStaff] = await readDirectory();
+          const dbCompanies = keepPendingModules(directory,getQueue());
           if (dbCompanies && dbCompanies.length > 0) {
             setCompaniesState(dbCompanies);
             setActiveCompanyId(prev => prev || dbCompanies[0].id);
@@ -1214,9 +1185,12 @@ export default function App() {
             }
           }
           if (dbStaff && dbStaff.length > 0) {
-            setStaffListState(ensurePermissions(dbStaff));
+            const remoteIds = new Set(dbStaff.map(remote => JSON.stringify([remote.companyId,remote.id])));
+            const combined = [...dbStaff, ...(loadedData?.staffList || []).filter((local: Staff) =>
+              !remoteIds.has(JSON.stringify([local.companyId,local.id])))];
+            setStaffListState(ensurePermissions(combined));
             if (loadedData) {
-              loadedData.staffList = dbStaff;
+              loadedData.staffList = combined;
             } else {
               loadedData = { ...loadedData, staffList: dbStaff };
             }
@@ -1361,7 +1335,7 @@ export default function App() {
       }
 
       setDataLoaded(true);
-      if (!isSupabaseInitialized()) {
+      if (!isD1Initialized()) {
         setDbLoaded(true);
       }
     };
@@ -1371,7 +1345,7 @@ export default function App() {
 
   // Subscribe to offline sync queue state changes
   useEffect(() => {
-    if (!isSupabaseInitialized()) return;
+    if (!isD1Initialized()) return;
 
     const unsubscribe = addSyncListener((status, pendingCount) => {
       setSyncStatus(status);
@@ -1416,67 +1390,49 @@ export default function App() {
     return () => unsubscribe();
   }, [companies, staffList, usedKeys, user, showEnterPinScreen]);
 
-  // Supabase Real-time Snapshots for active company
-  // Cloudflare D1 Synchronization & Data Loading for active company
+  const refreshId = useRef(0);
+  const refreshCompany = async (force = false) => {
+    if (!allowed || reviewer(user?.email || user?.username || "")) return false;
+    const request = ++refreshId.current;
+    const revision = syncRevision();
+    const results = await readCompany(activeCompanyId, force);
+    // An edit or acknowledgement during the read makes this snapshot stale.
+    if (request !== refreshId.current || revision !== syncRevision()) return false;
+    const queue = getQueue();
+    const [clients, tasks, invoices, transactions, documents, workflows, staff,
+      attendance, reports, timesheets, payroll] = results.map((rows, index) =>
+        prepareSnapshot(activeCompanyId, collections[index], rows, queue));
+    setCompanyData(prev => {
+      const old = prev[activeCompanyId];
+      const next = {
+        clients: stableRows(old?.clients, clients(old?.clients)),
+        tasks: stableRows(old?.tasks, tasks(old?.tasks)),
+        invoices: stableRows(old?.invoices, invoices(old?.invoices)),
+        transactions: stableRows(old?.transactions, transactions(old?.transactions)),
+        documents: stableRows(old?.documents, documents(old?.documents)),
+        workflows: stableRows(old?.workflows, workflows(old?.workflows)),
+      };
+      if (old && Object.keys(next).every(key => old[key] === next[key])) return prev;
+      return { ...prev, [activeCompanyId]: {...old, ...next} };
+    });
+    setStaffListState(prev => replaceScoped(prev, activeCompanyId, ensurePermissions(staff(scoped(prev, activeCompanyId)))));
+    setAttendanceState(prev => replaceScoped(prev, activeCompanyId, attendance(scoped(prev, activeCompanyId))));
+    setReportsState(prev => replaceScoped(prev, activeCompanyId, reports(scoped(prev, activeCompanyId))));
+    setTimesheetsState(prev => replaceScoped(prev, activeCompanyId, timesheets(scoped(prev, activeCompanyId))));
+    setPayrollState(prev => replaceScoped(prev, activeCompanyId, payroll(scoped(prev, activeCompanyId))));
+    return true;
+  };
+
   useEffect(() => {
     if (!activeCompanyId || !user) return;
-
+    let running = false;
+    let disposed = false;
     const loadCompanyData = async () => {
-      setDbLoaded(false);
+      if (running || !allowed) return;
+      running = true;
       try {
-        if (isSupabaseInitialized()) {
-          const collections = ['clients', 'tasks', 'invoices', 'transactions', 'documents', 'workflows', 'staff', 'attendance', 'reports', 'timesheets', 'payroll'];
-          const results = await Promise.all(collections.map(col => fetchDocs(col, activeCompanyId)));
-
-          const clientsList: Client[] = results[0] || [];
-          const tasksList: Task[] = results[1] || [];
-          const invoicesList: Invoice[] = results[2] || [];
-          const transactionsList: Transaction[] = results[3] || [];
-          const documentsList: AppDocument[] = results[4] || [];
-          const workflowsList: Workflow[] = results[5] || [];
-          const staffListLocal: Staff[] = results[6] || [];
-          const attendanceList: Attendance[] = results[7] || [];
-          const reportsList: DailyReport[] = results[8] || [];
-          const timesheetsList: TimesheetEntry[] = results[9] || [];
-          const payrollList: PayrollRecord[] = results[10] || [];
-
-          const mergeById = <T extends { id: string }>(remote: T[], local: T[] = []) => {
-            const remoteIds = new Set(remote.map(r => r.id));
-            const localUnsynced = local.filter(l => !remoteIds.has(l.id));
-            return [...remote, ...localUnsynced];
-          };
-
-          setCompanyData(prev => {
-            const currentCompanyData = prev[activeCompanyId] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [] };
-            return {
-              ...prev,
-              [activeCompanyId]: {
-                clients: mergeById(clientsList, currentCompanyData.clients),
-                tasks: mergeById(tasksList, currentCompanyData.tasks),
-                invoices: mergeById(invoicesList, currentCompanyData.invoices),
-                transactions: mergeById(transactionsList, currentCompanyData.transactions),
-                documents: mergeById(documentsList, currentCompanyData.documents),
-                workflows: mergeById(workflowsList, currentCompanyData.workflows || [])
-              }
-            };
-          });
-
-          if (staffListLocal.length > 0) {
-            setStaffListState(prev => ensurePermissions(mergeById(staffListLocal, prev)));
-          }
-          if (attendanceList.length > 0) {
-            setAttendanceState(prev => mergeById(attendanceList, prev));
-          }
-          if (reportsList.length > 0) {
-            setReportsState(prev => mergeById(reportsList, prev));
-          }
-          if (timesheetsList.length > 0) {
-            setTimesheetsState(prev => mergeById(timesheetsList, prev));
-          }
-          if (payrollList.length > 0) {
-            setPayrollState(prev => mergeById(payrollList, prev));
-          }
-
+        if (isD1Initialized()) {
+          if (!await refreshCompany() || disposed) return;
           setRealtimeStatus('connected');
           setDbError(null);
         } else {
@@ -1489,51 +1445,49 @@ export default function App() {
         setRealtimeStatus('error');
         setDbLoaded(true);
       }
+      finally { running = false; }
     };
 
     loadCompanyData();
-
-    // Background sync polling for Cloudflare D1 (every 15 seconds)
-    const pollTimer = setInterval(() => {
-      if (isSupabaseInitialized() && activeCompanyId && user) {
-        loadCompanyData();
-      }
-    }, 15000);
-
+    const pollTimer = setInterval(loadCompanyData, 15000);
     return () => {
+      disposed = true;
+      refreshId.current++;
       clearInterval(pollTimer);
     };
-  }, [activeCompanyId, user]);
+  }, [activeCompanyId, user, allowed]);
 
-  // Automated Hourly Local Disk Backup (Every 60 minutes)
+  // Refresh only the company preferences, never staff credentials or unrelated firm fields.
   useEffect(() => {
-    const backupToLocalDisk = async () => {
+    if (!scopeId || !user || !dbLoaded || !isD1Initialized() || reviewer(user.email || user.username)) return;
+    let disposed = false;
+    let running = false;
+    const refreshModules = async () => {
+      if (running || !navigator.onLine || document.hidden) return;
+      running = true;
       try {
-        const payload = {
-          companies: companies,
-          activeCompanyId,
-          companyData,
-          staffList,
-          attendance,
-          reports,
-          timesheets,
-          payroll,
-          usedKeys: []
-        };
-        localStorage.setItem('office-boy-data', JSON.stringify(payload));
-        if (window.electronAPI?.saveAppData) {
-          await window.electronAPI.saveAppData(payload);
-          console.log("[Hourly Backup] Automated 1-hour local disk backup saved.");
-        }
-      } catch (e) {
-        console.error("Hourly backup error:", e);
-      }
+        if (isDocPendingSync('companies',scopeId)) return;
+        const revision = syncRevision();
+        const rows = await executeD1Query(
+          "SELECT json_extract(data,'$.modules') AS modules FROM office_boy_data WHERE collection='companies' AND id=? AND company_id=?",
+          [scopeId,scopeId]);
+        if (disposed || revision !== syncRevision() || isDocPendingSync('companies',scopeId) || !rows[0]?.modules) return;
+        const settings = JSON.parse(rows[0].modules);
+        setCompaniesState(previous=>updateModules(previous,scopeId,settings));
+      } catch (error) {
+        console.warn('Keeping local module preferences until the next refresh.',error);
+      } finally { running=false; }
     };
-
-    // Run backup every 60 minutes (3,600,000 ms)
-    const hourlyBackupTimer = setInterval(backupToLocalDisk, 60 * 60 * 1000);
-    return () => clearInterval(hourlyBackupTimer);
-  }, [companies, activeCompanyId, companyData, staffList, attendance, reports, timesheets, payroll]);
+    const timer=window.setInterval(refreshModules,60000);
+    window.addEventListener('online',refreshModules);
+    document.addEventListener('visibilitychange',refreshModules);
+    return () => {
+      disposed=true;
+      window.clearInterval(timer);
+      window.removeEventListener('online',refreshModules);
+      document.removeEventListener('visibilitychange',refreshModules);
+    };
+  }, [scopeId,user,dbLoaded]);
 
   // Sync Companies list from Cloudflare D1
   useEffect(() => {
@@ -1542,19 +1496,21 @@ export default function App() {
 
     const email = targetEmail.toLowerCase();
 
+    let cancelled = false;
     const loadCompanies = async () => {
-      if (!isSupabaseInitialized()) return;
+      if (!isD1Initialized()) return;
       try {
         const rows = await fetchDocs('companies');
-        const compsList = rows as Company[];
+        if (cancelled) return;
+        const compsList = keepPendingModules(rows,getQueue());
 
-        const allowedComps = compsList.filter(c =>
+        const allowedComps = compsList.filter(c => user ? mayOpen(user,c) :
           c.ownerEmail?.toLowerCase() === email ||
           c.invitedEmails?.map(e => e.toLowerCase()).includes(email)
         );
 
         if (allowedComps.length > 0) {
-          setCompaniesState(allowedComps);
+          setCompaniesState(prev => [...prev.filter(c => !allowedComps.some(a => a.id === c.id)), ...allowedComps]);
           setActiveCompanyId(prev => {
             const role = user?.role || 'Staff';
             if (role === 'Staff') {
@@ -1573,72 +1529,26 @@ export default function App() {
     };
 
     loadCompanies();
+    return () => { cancelled = true; };
   }, [user, pendingGoogleUser]);
-
-  // Listen to the active user's staff record if they are staff to handle real-time deactivation/deletion
-  useEffect(() => {
-    if (!supabase || !user || user.role !== 'Staff') return;
-
-    const checkActiveStaff = async () => {
-      try {
-        const staffData = await fetchDoc('staff', user.id) as Staff | null;
-        if (!staffData) {
-          alert("Your account access has been revoked.");
-          handleLogout();
-        } else if (staffData.isArchived) {
-          alert("Your account has been deactivated/archived by the administrator.");
-          handleLogout();
-        }
-      } catch (err) {
-        console.error("Error checking active staff record:", err);
-      }
-    };
-    checkActiveStaff();
-
-    const channel = supabase
-      .channel(`active-staff-${user.id}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'office_boy_data',
-          filter: 'collection=eq.staff'
-        },
-        (payload) => {
-          const { eventType, new: newRow, old: oldRow } = payload;
-          if (eventType === 'DELETE' && oldRow.id === user.id) {
-            alert("Your account access has been revoked.");
-            handleLogout();
-          } else if ((eventType === 'INSERT' || eventType === 'UPDATE') && newRow.id === user.id) {
-            const data = newRow.data as Staff;
-            if (data.isArchived) {
-              alert("Your account has been deactivated/archived by the administrator.");
-              handleLogout();
-            }
-          }
-        }
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [user, supabase]);
 
   // Save to disk & localStorage reactive useEffect (only trigger after database loaded)
   useEffect(() => {
-    if (!dataLoaded) return;
+    if (!dataLoaded || window.location.hash.startsWith('#floating-')) return;
+    let deadlines;
+    try { deadlines = readDeadlines(allCompanies); }
+    catch (error) { console.error('Unreadable deadlines, keeping the previous save',error); return; }
 
     const dataToSave = {
-      companies,
+      deadlines,
+      companies: allCompanies,
       activeCompanyId,
       companyData,
-      staffList,
-      attendance,
-      reports,
-      timesheets,
-      payroll,
+      staffList: allStaffList,
+      attendance: allAttendance,
+      reports: allReports,
+      timesheets: allTimesheets,
+      payroll: allPayroll,
       usedKeys
     };
 
@@ -1651,11 +1561,13 @@ export default function App() {
 
     // Save to Electron if available
     if (window.electronAPI) {
-      window.electronAPI.saveAppData(dataToSave).catch(err => {
+      window.electronAPI.saveAppData(dataToSave).then(result => {
+        if (!result.success) throw Error(result.error);
+      }).catch(err => {
         console.error("Failed to save app data to Electron:", err);
       });
     }
-  }, [companies, activeCompanyId, companyData, staffList, attendance, reports, timesheets, payroll, usedKeys, dataLoaded]);
+  }, [allCompanies, activeCompanyId, companyData, allStaffList, allAttendance, allReports, allTimesheets, allPayroll, usedKeys, dataLoaded, deadlineVersion]);
 
   // Floating work desk: show when logged in, sync task/attendance state to tray & floating windows
   useEffect(() => {
@@ -1735,7 +1647,11 @@ export default function App() {
     });
 
     const unsubUpdateTask = workdesk.onUpdateTask?.(({ taskId, status }) => {
-      setTasks(prev => prev.map(t => (t.id === taskId ? { ...t, status } : t)));
+      const task = tasks.find(t => t.id === taskId);
+      if (!task) return;
+      const validation = validateWorkflowTransition(task,status,workflows,documents);
+      if (!validation.allowed) return alert(validation.unmetConditions.join('\n'));
+      setTasks(prev => prev.map(t => t.id === taskId ? { ...t,status,progress:statusProgress(status) } : t));
     });
 
     const unsubUpdateTicket = workdesk.onUpdateTicket?.(({ taskId, ticketId, status }) => {
@@ -1787,65 +1703,14 @@ export default function App() {
       unsubUpdateTicket?.();
       unsubSendChat?.();
     };
-  }, [user, attendance]);
-
-  // Real-time Single Device Session Enforcement
-  useEffect(() => {
-    if (!supabase || !user) return;
-
-    const checkSession = async () => {
-      try {
-        const data = await fetchDoc('sessions', user.id);
-        // Bypass single-device session logout check for testing
-        /*
-        if (data && data.isLoggedIn && data.activeDeviceId !== deviceId) {
-          alert("You have been logged out because this account is now logged in on another device.");
-          handleLogout();
-        }
-        */
-      } catch (err) {
-        console.error("Error checking session:", err);
-      }
-    };
-    checkSession();
-
-    const channel = supabase
-      .channel(`user-session-${user.id}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'office_boy_data',
-          filter: 'collection=eq.sessions'
-        },
-        (payload) => {
-          const { eventType, new: newRow } = payload;
-          if ((eventType === 'INSERT' || eventType === 'UPDATE') && newRow.id === user.id) {
-            const data = newRow.data;
-            // Bypass single-device session logout check for testing
-            /*
-            if (data && data.isLoggedIn && data.activeDeviceId !== deviceId) {
-              alert("You have been logged out because this account is now logged in on another device.");
-              handleLogout();
-            }
-            */
-          }
-        }
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [user, supabase]);
+  }, [user, attendance, tasks, activeCompanyId, activeData.workflows, documents]);
 
   // Automatic punch-in and timesheet registration for staff on system startup
   useEffect(() => {
-    if (!user || user.role !== 'Staff' || !dataLoaded) return;
+    if (!allowed || !user || user.role !== 'Staff' || !dataLoaded) return;
 
     const todayStr = getTodayDateString();
-    const hasPunchedToday = attendanceRef.current.some(a => a.staffId === user.id && a.date === todayStr);
+    const hasPunchedToday = !!getTodayAttendance(attendanceRef.current,user.id);
 
     if (!hasPunchedToday) {
       const compId = activeCompanyId || user.companyId || '';
@@ -1876,11 +1741,12 @@ export default function App() {
       };
       setTimesheets(prev => [newTimesheet, ...prev]);
 
-      console.log(`Auto-attendance and timesheet created for staff member: ${user.name}`);
     }
-  }, [user, dataLoaded]);
+  }, [user, dataLoaded, allowed]);
 
   const handleSwitchCompany = (newCompanyId: string) => {
+    if (!mayOpen(user, companies.find(c => c.id === newCompanyId))) return;
+    refreshId.current++;
     setActiveCompanyId(newCompanyId);
     setActiveTab('dashboard');
     setSelectedTaskId(null);
@@ -1902,19 +1768,8 @@ export default function App() {
     const foundUser = allUsers.find(u => u.username === username && u.password === password);
 
     if (foundUser) {
-      if (isSupabaseInitialized()) {
+      if (isD1Initialized()) {
         try {
-          setSupabaseAuthHeaders(foundUser.id, foundUser.role, foundUser.companyId || null, foundUser.email || null);
-          const sessionData = await fetchDoc('sessions', foundUser.id);
-          if (sessionData) {
-            // Bypass single-device session check for testing
-            /*
-            if (sessionData.isLoggedIn && sessionData.activeDeviceId !== deviceId) {
-              setError("This account is currently logged in on another device. Please log out from that device first.");
-              return;
-            }
-            */
-          }
           await saveDoc('sessions', foundUser.id, {
             userId: foundUser.id,
             email: foundUser.email || foundUser.username,
@@ -1962,50 +1817,13 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState(false);
 
   const handleSyncDatabase = async () => {
-    if (!isSupabaseInitialized() || !activeCompanyId || !user) return;
+    if (!isD1Initialized() || !activeCompanyId || !user) return;
     setIsSyncing(true);
     try {
       // 1. Flush any pending offline queue items to Cloudflare D1
-      await flushSyncQueue();
+      await requireSynced();
 
-      // 2. Fetch fresh data for all collections from Cloudflare D1
-      const [
-        clientsList,
-        tasksList,
-        invoicesList,
-        transactionsList,
-        documentsList,
-        staffListLocal,
-        attendanceList,
-        reportsList,
-        timesheetsList
-      ] = await Promise.all([
-        fetchDocs('clients', activeCompanyId),
-        fetchDocs('tasks', activeCompanyId),
-        fetchDocs('invoices', activeCompanyId),
-        fetchDocs('transactions', activeCompanyId),
-        fetchDocs('documents', activeCompanyId),
-        fetchDocs('staff', activeCompanyId),
-        fetchDocs('attendance', activeCompanyId),
-        fetchDocs('reports', activeCompanyId),
-        fetchDocs('timesheets', activeCompanyId)
-      ]);
-
-      setCompanyData(prev => ({
-        ...prev,
-        [activeCompanyId]: {
-          clients: (clientsList || []) as Client[],
-          tasks: (tasksList || []) as Task[],
-          invoices: (invoicesList || []) as Invoice[],
-          transactions: (transactionsList || []) as Transaction[],
-          documents: (documentsList || []) as AppDocument[]
-        }
-      }));
-
-      if (staffListLocal && staffListLocal.length > 0) setStaffListState(ensurePermissions(staffListLocal as Staff[]));
-      if (attendanceList && attendanceList.length > 0) setAttendanceState(attendanceList as Attendance[]);
-      if (reportsList && reportsList.length > 0) setReportsState(reportsList as DailyReport[]);
-      if (timesheetsList && timesheetsList.length > 0) setTimesheetsState(timesheetsList as TimesheetEntry[]);
+      if (!await refreshCompany(true)) throw new Error('Data changed during refresh. Retry sync.');
 
       alert("Cloudflare D1 Database sync complete. Local pending queue successfully flushed.");
     } catch (err: any) {
@@ -2018,13 +1836,13 @@ export default function App() {
   };
 
   const handleMigrateLocalDataToD1 = async () => {
-    if (!isSupabaseInitialized()) {
+    if (!isD1Initialized()) {
       alert("Cloudflare D1 is not initialized. Please configure your Cloudflare D1 Database credentials first.");
       return;
     }
 
     const confirmMigrate = window.confirm(
-      "MIGRATE LOCAL DISK & SUPABASE DATA TO CLOUDFLARE D1:\n\n" +
+      "MIGRATE LOCAL DISK DATA TO CLOUDFLARE D1:\n\n" +
       "This will scan your local disk store (office-boy-data.json and browser memory) and push all companies, clients, tasks, invoices, transactions, documents, and staff records into your Cloudflare D1 database.\n\n" +
       "Would you like to proceed with the migration?"
     );
@@ -2059,6 +1877,18 @@ export default function App() {
           reports: reports,
           timesheets: timesheets
         };
+      }
+
+      // Only migrate a whole local file if every source company belongs to this admin.
+      const permitted = new Set(companies.map(company => company.id));
+      const sourceIds = [
+        ...(localData.companies || []).map((company: Company) => company.id),
+        ...Object.keys(localData.companyData || {}),
+        ...['staffList','attendance','reports','timesheets'].flatMap(field =>
+          (localData[field] || []).map((row: any) => row.companyId))
+      ];
+      if (user?.role !== 'Admin' || sourceIds.some(id => !id || !permitted.has(id))) {
+        throw new Error('Some local records have an unknown or inaccessible company. No migration started.');
       }
 
       // 2. Migrate Companies
@@ -2163,12 +1993,12 @@ export default function App() {
       }
 
       // 7. Flush queue to execute all inserts on Cloudflare D1
-      await flushSyncQueue();
+      await requireSynced();
 
       alert(
         `CLOUDFLARE D1 MIGRATION COMPLETE!\n\n` +
         `Successfully uploaded ${totalItemsMigrated} records (Companies, Tasks, Clients, Invoices, Transactions, Documents, Staff) to Cloudflare D1.\n\n` +
-        `All your local disk and Supabase workspace data is now safely backed up to Cloudflare D1.`
+        `The selected records have been synchronized with Cloudflare D1.`
       );
     } catch (err: any) {
       console.error("Migration error:", err);
@@ -2178,186 +2008,44 @@ export default function App() {
     }
   };
 
-  const handleImportDummyData = async () => {
-    let targetCompanyId = activeCompanyId;
-    if (!targetCompanyId) {
-      if (companies.length > 0) {
-        targetCompanyId = companies[0].id;
-        setActiveCompanyId(targetCompanyId);
-      } else {
-        const newCompId = 'company_' + Date.now();
-        const demoCompany: Company = {
-          id: newCompId,
-          name: 'Demo Practice Firm',
-          gstNumber: '33AAACA1234B1Z9',
-          hasGst: true,
-          createdAt: new Date().toLocaleDateString('en-GB')
-        };
-        setCompaniesState([demoCompany]);
-        targetCompanyId = newCompId;
-        setActiveCompanyId(newCompId);
-      }
-    }
-
+  const licenseSequence = useRef(0);
+  const checkLicenseStatus = async (account: User) => {
+    const request = ++licenseSequence.current;
+    const email = account.email || account.username;
+    if (!email || reviewer(email)) return;
     try {
-      setIsSyncing(true);
-      const dummy = generateDummyTestingData(targetCompanyId);
-
-      // Merge into current React state
-      setCompanyData(prev => {
-        const cur = prev[targetCompanyId] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [] };
-        return {
-          ...prev,
-          [targetCompanyId]: {
-            clients: [...cur.clients, ...dummy.clients],
-            tasks: [...cur.tasks, ...dummy.tasks],
-            invoices: [...cur.invoices, ...dummy.invoices],
-            transactions: [...cur.transactions, ...dummy.transactions],
-            documents: [...(cur.documents || []), ...dummy.documents]
-          }
-        };
-      });
-
-      setStaffListState(prev => [...prev, ...dummy.staffList]);
-      setAttendanceState(prev => [...prev, ...dummy.attendance]);
-      setReportsState(prev => [...prev, ...dummy.reports]);
-      setTimesheetsState(prev => [...prev, ...dummy.timesheets]);
-      setPayrollState(prev => [...prev, ...dummy.payroll]);
-
-      // Persist immediately to local storage backup
-      try {
-        const localRaw = localStorage.getItem('office-boy-data');
-        const localParsed = localRaw ? JSON.parse(localRaw) : {};
-        const curData = companyData[targetCompanyId] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [] };
-        const updatedCompanyData = {
-          ...companyData,
-          [targetCompanyId]: {
-            clients: [...curData.clients, ...dummy.clients],
-            tasks: [...curData.tasks, ...dummy.tasks],
-            invoices: [...curData.invoices, ...dummy.invoices],
-            transactions: [...curData.transactions, ...dummy.transactions],
-            documents: [...(curData.documents || []), ...dummy.documents]
-          }
-        };
-        const updatedStaffList = [...staffList, ...dummy.staffList];
-        const updatedAttendance = [...attendance, ...dummy.attendance];
-        const updatedReports = [...reports, ...dummy.reports];
-        const updatedTimesheets = [...timesheets, ...dummy.timesheets];
-        const updatedPayroll = [...payroll, ...dummy.payroll];
-
-        const payload = {
-          ...localParsed,
-          companyData: updatedCompanyData,
-          staffList: updatedStaffList,
-          attendance: updatedAttendance,
-          reports: updatedReports,
-          timesheets: updatedTimesheets,
-          payroll: updatedPayroll
-        };
-
-        localStorage.setItem('office-boy-data', JSON.stringify(payload));
-        if (window.electronAPI?.saveAppData) {
-          await window.electronAPI.saveAppData(payload);
-        }
-      } catch (e) {
-        console.error("Local storage save error during dummy import:", e);
-      }
-
-      // Save to Cloudflare D1 if online/initialized
-      if (isSupabaseInitialized()) {
-        for (const c of dummy.clients) await saveDoc('clients', c.id, c, targetCompanyId);
-        for (const t of dummy.tasks) await saveDoc('tasks', t.id, t, targetCompanyId);
-        for (const i of dummy.invoices) await saveDoc('invoices', i.id, i, targetCompanyId);
-        for (const tx of dummy.transactions) await saveDoc('transactions', tx.id, tx, targetCompanyId);
-        for (const d of dummy.documents) await saveDoc('documents', d.id, d, targetCompanyId);
-        for (const s of dummy.staffList) await saveDoc('staff', s.id, s, targetCompanyId);
-        for (const a of dummy.attendance) await saveDoc('attendance', a.id, a, targetCompanyId);
-        for (const r of dummy.reports) await saveDoc('reports', r.id, r, targetCompanyId);
-        for (const ts of dummy.timesheets) await saveDoc('timesheets', ts.id, ts, targetCompanyId);
-        for (const p of dummy.payroll) await saveDoc('payroll', p.id, p, targetCompanyId);
-        await flushSyncQueue();
-      }
-
-      alert("SUCCESS! Complete sample testing & demo data (Clients, Mandates, GST Invoices, Ledger, Documents, Staff, Attendance, Timesheets & Payroll) imported successfully into your active workspace.");
-    } catch (err: any) {
-      console.error("Error importing dummy data:", err);
-      alert("Failed to import dummy data: " + (err.message || String(err)));
-    } finally {
-      setIsSyncing(false);
-    }
-  };
-
-  const checkLicenseStatus = async (userObj: User) => {
-    if (!userObj) return false;
-    const emailVal = userObj.email || userObj.username || userObj.id || userObj.name;
-    if (!emailVal) return false;
-    
-    const isGuestOrDemo = 
-      emailVal.toLowerCase().includes('guest') || 
-      emailVal.toLowerCase().includes('demo') || 
-      emailVal.toLowerCase().includes('reviewer') ||
-      emailVal.toLowerCase().includes('playstore') ||
-      emailVal.toLowerCase().includes('test');
-
-    if (isGuestOrDemo || authService.isSuperAdmin(userObj)) {
-      setSubscriptionInfo({
-        uid: userObj.id,
-        email: emailVal.toLowerCase(),
-        name: userObj.name,
-        role: isGuestOrDemo ? 'User' : 'SuperAdmin',
-        licenseStatus: 'Active',
-        planId: 'demo',
-        licenseKey: 'DEMO-FREE-REVIEWER-LICENSE',
-        registrationDate: new Date().toISOString()
-      });
-      return true;
-    }
-
-    try {
-      const info = await adminService.registerUserOnLogin(
-        userObj.id,
-        emailVal,
-        userObj.name,
-        userObj.photoURL || undefined
-      );
-
-      const localStatus = localStorage.getItem(`license_status_${userObj.id}`);
-      if (localStatus === 'Active') {
-        info.licenseStatus = 'Active';
-      }
-
-      setSubscriptionInfo(info);
-      return info.licenseStatus === 'Active';
-    } catch (e) {
-      console.error("Failed to check license status:", e);
-      const localStatus = (localStorage.getItem(`license_status_${userObj.id}`) as any) || 'Unlicensed';
-      const planId = (localStorage.getItem(`license_plan_${userObj.id}`) as any) || undefined;
-      const licenseKey = (localStorage.getItem(`license_key_${userObj.id}`) as any) || undefined;
-      const expiryDate = (localStorage.getItem(`license_expiry_${userObj.id}`) as any) || undefined;
-
-      const fallbackInfo: UserSubscriptionInfo = {
-        uid: userObj.id,
-        email: emailVal.toLowerCase(),
-        name: userObj.name,
-        role: 'User',
-        licenseStatus: localStatus,
-        planId,
-        licenseKey,
-        expiryDate,
-        registrationDate: new Date().toISOString()
-      };
-      setSubscriptionInfo(fallbackInfo);
-      return localStatus === 'Active';
+      const info = await licenseService.check(account.id,email,account.name,account.photoURL);
+      if (request === licenseSequence.current) setSubscriptionInfo(info);
+    } catch (error) {
+      if (request === licenseSequence.current) setSubscriptionInfo(null);
+      console.error('Subscription check failed',error);
     }
   };
 
   useEffect(() => {
-    if (user) {
-      checkLicenseStatus(user);
-    } else {
-      setSubscriptionInfo(null);
-    }
-  }, [user]);
+    setSubscriptionInfo(null);
+    if (!user) return;
+    const refresh = () => { void checkLicenseStatus(user); };
+    refresh();
+    const timer = window.setInterval(refresh, 5 * 60_000);
+    window.addEventListener('online',refresh);
+    window.addEventListener('focus',refresh);
+    return () => {
+      licenseSequence.current++;
+      window.clearInterval(timer);
+      window.removeEventListener('online',refresh);
+      window.removeEventListener('focus',refresh);
+    };
+  }, [user?.id,user?.email,user?.username]);
+
+  useEffect(() => {
+    if (!subscriptionInfo?.validUntil) return;
+    const end = subscriptionInfo.validUntil;
+    const timer = window.setTimeout(() => {
+      setSubscriptionInfo(current => current?.validUntil === end ? null : current);
+    }, Math.max(0,end-Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [subscriptionInfo?.validUntil]);
 
   const handleLogout = async () => {
     const loggedInUser = user;
@@ -2370,7 +2058,7 @@ export default function App() {
     localStorage.removeItem('remembered-user');
     saveSessionToSharedStore(null, null, null);
 
-    if (isSupabaseInitialized() && loggedInUser) {
+    if (isD1Initialized() && loggedInUser) {
       try {
         await mergeAndSaveDoc('sessions', loggedInUser.id, {
           isLoggedIn: false,
@@ -2440,18 +2128,13 @@ export default function App() {
   };
 
   const performLocalOfflineAuth = async (profile: { email: string; name: string; photoURL?: string; company?: Company }) => {
-    const isGuestUser = 
-      profile.email.toLowerCase().includes('guest') || 
-      profile.email.toLowerCase().includes('reviewer') || 
-      profile.email.toLowerCase().includes('demo') || 
-      profile.email.toLowerCase().includes('playstore') || 
-      profile.email.toLowerCase().includes('test');
-
-    let company = isGuestUser ? DEMO_COMPANIES[0] : (profile.company || companies.find(c => c.ownerEmail?.toLowerCase() === profile.email.toLowerCase()));
-    if (!company && !isGuestUser && companies.length > 0) {
-      company = companies[0];
-    }
-    if (!company && !isGuestUser) {
+    const isGuestUser = reviewer(profile.email);
+    const loginEmail = profile.email.toLowerCase();
+    const owns = (company?: Company) => company?.ownerEmail?.toLowerCase() === loginEmail;
+    let company = isGuestUser ? DEMO_COMPANIES[0] : (owns(profile.company) ? profile.company : companies.find(owns));
+    const knownStaff = allStaffList.some(member => member.email?.toLowerCase() === loginEmail && member.companyId);
+    const invited = companies.some(c => c.invitedEmails?.some(e => e.toLowerCase() === loginEmail));
+    if (!company && !isGuestUser && !knownStaff && !invited) {
       const autoCompany: Company = {
         id: 'company_' + Date.now(),
         name: profile.name ? `${profile.name}'s Firm` : 'Office Boy Firm',
@@ -2460,7 +2143,7 @@ export default function App() {
         invitedEmails: []
       };
       company = autoCompany;
-      setCompaniesState([autoCompany]);
+      setCompaniesState(prev => [...prev, autoCompany]);
     }
     if (company) {
       const loggedInUser: User = {
@@ -2508,7 +2191,7 @@ export default function App() {
     }
 
     const staffCompany = companies.find(c => c.invitedEmails?.some(e => e.toLowerCase() === profile.email.toLowerCase()));
-    const pendingStaff = staffList.find(s => s.email?.toLowerCase() === profile.email.toLowerCase());
+    const pendingStaff = allStaffList.find(s => s.companyId && s.email?.toLowerCase() === profile.email.toLowerCase());
 
     if (staffCompany || pendingStaff) {
       let finalStaff: Staff;
@@ -2538,7 +2221,7 @@ export default function App() {
           role: 'Staff',
           email: profile.email,
           specialization: 'Generalist',
-          companyId: activeCompanyId,
+          companyId: staffCompany?.id || activeCompanyId,
           permissions: { ...DEFAULT_STAFF_PERMISSIONS }
         };
 
@@ -2546,7 +2229,8 @@ export default function App() {
         finalStaff = newStaffMember;
       }
 
-      const activeCompId = staffCompany?.id || companies[0]?.id || 'my-company';
+      const activeCompId = finalStaff.companyId || staffCompany?.id;
+      if (!activeCompId) return;
 
       const loggedInUser: User = {
         id: finalStaff.id,
@@ -2600,11 +2284,11 @@ export default function App() {
 
     isFirstAuthCheck.current = false;
     setUser(newAdminUser);
-    await checkLicenseStatus(newAdminUser);
+
     return;
   };
 
-  const handleGoogleUserSelect = async (profile: { email: string; name: string; photoURL?: string; googleAccessToken?: string; company?: Company }) => {
+  const handleGoogleUserSelect = async (profile: { email: string; name: string; photoURL?: string; googleAccessToken?: string; pairedCompanyId?: string; company?: Company }) => {
     setShowGoogleModal(false);
     setError('');
 
@@ -2625,12 +2309,11 @@ export default function App() {
     }
 
     const email = profile.email.toLowerCase();
+    if (reviewer(email)) return performLocalOfflineAuth(profile);
 
     const verifyAndWriteSession = async (userObj: User) => {
-      if (!isSupabaseInitialized()) return true;
+      if (!isD1Initialized()) return true;
       try {
-        setSupabaseAuthHeaders(userObj.id, userObj.role, userObj.companyId || null, userObj.email || null);
-        const sessionData = await fetchDoc('sessions', userObj.id);
         await saveDoc('sessions', userObj.id, {
           userId: userObj.id,
           email: userObj.email || userObj.username,
@@ -2645,24 +2328,14 @@ export default function App() {
       }
     };
 
-    if (isSupabaseInitialized()) {
+    if (isD1Initialized()) {
       try {
         const email = profile.email.toLowerCase();
-        // Set temporary email header to allow RLS discovery check
-        setSupabaseAuthHeaders(null, null, null, email);
-
         // 1. Fetch companies to check for Admin ownership or invite
         const companyRows = await fetchDocs('companies');
-        let company = companyRows.find((c: any) => c.ownerEmail?.toLowerCase() === email) as Company | undefined;
-        if (!company && profile.company) {
-          company = profile.company;
-        }
-        if (!company && companyRows.length > 0) {
-          company = companyRows[0];
-        }
-        if (!company && companies.length > 0) {
-          company = companies[0];
-        }
+        const target = profile.pairedCompanyId;
+        let company = companyRows.find((c: any) => (!target || c.id===target) && c.ownerEmail?.toLowerCase() === email) as Company | undefined;
+        if (!company && profile.company?.ownerEmail?.toLowerCase() === email) company = profile.company;
 
         if (company) {
           const loggedInUser: User = {
@@ -2698,7 +2371,7 @@ export default function App() {
           }
           isFirstAuthCheck.current = false;
 
-          const isGuestUser = email.includes('guest') || email.includes('reviewer') || email.includes('demo');
+          const isGuestUser = reviewer(email);
           if (isGuestUser) {
             setCompanyData(prev => {
               const cur = prev[company.id] || { clients: [], tasks: [], invoices: [], transactions: [], documents: [] };
@@ -2726,9 +2399,9 @@ export default function App() {
           return;
         }
 
-        // 2. Check if they are registered staff in Supabase
+        // 2. Check if they are registered staff in Cloudflare D1
         const staffRows = await fetchDocs('staff');
-        const staffData = staffRows.find((s: any) => s.email?.toLowerCase() === email) as Staff | undefined;
+        const staffData = staffRows.find((s: any) => (!target || s.companyId===target) && s.email?.toLowerCase() === email) as Staff | undefined;
 
         if (staffData) {
           if (staffData.isArchived) {
@@ -2792,6 +2465,7 @@ export default function App() {
           return;
         }
 
+        if (target) return setError('This account no longer has access to the paired company.');
         // 3. Check if they are in the invited list of any company
         const inviteCompany = companyRows.find((c: any) =>
           c.invitedEmails?.some((e: string) => e.toLowerCase() === email)
@@ -2840,7 +2514,8 @@ export default function App() {
         }
 
         // 4. Log in as a new Admin and link company workspace
-        const fallbackComp = profile.company || companyRows[0] || companies[0];
+        const fallbackComp = companies.find(c => c.ownerEmail?.toLowerCase() === email);
+        if (!fallbackComp) setActiveCompanyId('');
         const newAdminUser: User = {
           id: `admin-${profile.email}`,
           name: profile.name,
@@ -2865,14 +2540,16 @@ export default function App() {
 
         isFirstAuthCheck.current = false;
         setUser(newAdminUser);
-        
-        await checkLicenseStatus(newAdminUser);
+
+
         return;
       } catch (err: any) {
-        console.warn("Supabase query error during login, falling back to local offline authentication:", err);
+        if(profile.pairedCompanyId) return setError('Reconnect and pair again to verify the company.');
+        console.warn("Cloudflare D1 query error during login, falling back to local offline authentication:", err);
         await performLocalOfflineAuth(profile);
       }
     } else {
+      if(profile.pairedCompanyId) return setError('Pairing requires a connection to the company database.');
       await performLocalOfflineAuth(profile);
     }
   };
@@ -2900,130 +2577,68 @@ export default function App() {
     }
   }, [isInitialized]);
 
-  const handleActivateCompany = async ({ companyName, keyUsed }: { companyName: string; keyUsed: string }) => {
-    if (!pendingGoogleUser) return;
-
-    // Register Key Used
-    const updatedUsedKeys = [...usedKeys, keyUsed];
-    setUsedKeys(updatedUsedKeys);
-
-    // Create New Company
-    const companyId = `comp-${Date.now()}`;
-    const newCompany: Company = {
-      id: companyId,
-      name: companyName,
-      createdAt: new Date().toLocaleDateString('en-GB'),
-      ownerEmail: pendingGoogleUser.email,
-      activationKey: keyUsed,
-      invitedEmails: []
-    };
-
-    if (isSupabaseInitialized()) {
-      try {
-        await saveDoc('companies', companyId, newCompany);
-        await saveDoc('keys', keyUsed, { usedBy: pendingGoogleUser.email, usedAt: new Date().toISOString() });
-      } catch (e) {
-        console.error("Error activating company in Supabase:", e);
-      }
-    } else {
-      setCompanies(prev => [...prev, newCompany]);
-      setCompanyData(prev => ({
-        ...prev,
-        [companyId]: { clients: [], tasks: [], invoices: [], transactions: [], documents: [] }
-      }));
-    }
-
-    // Log in the Super Admin
-    const loggedInUser: User = {
-      id: `admin-${pendingGoogleUser.email}`,
-      name: pendingGoogleUser.name,
-      username: pendingGoogleUser.email,
-      role: 'Admin',
-      email: pendingGoogleUser.email,
-      isSuperAdmin: true,
-      companyId: companyId
-    };
-
-    setActiveCompanyId(companyId);
-
-    // Save profile locally
-    localStorage.setItem('remembered-user', JSON.stringify(loggedInUser));
-    localStorage.setItem('remembered-user-id', loggedInUser.id);
-
-    isFirstAuthCheck.current = false;
-    setUser(loggedInUser);
-
-    // Trigger Create PIN since it's a new Super Admin account
-    setShowCreatePinScreen(true);
-
-    // Clear state
-    setPendingGoogleUser(null);
+  const handleActivateCompany = ({companyName}:{companyName:string}) => {
+    if(!user || user.role!=='Admin' || !companyName.trim() || !isUserLicensed || isGuestOrDemoUser)
+      return alert('Sign in with an active administrator subscription to register a firm.');
+    handleOnboardingCompanyCreated({
+      id:crypto.randomUUID(), name:companyName.trim(), ownerEmail:user.email || user.username,
+      createdAt:new Date().toLocaleDateString('en-GB'), invitedEmails:[]
+    });
     setShowActivationScreen(false);
   };
 
   const handleJoinCompany = async (companyId: string) => {
-    if (!pendingGoogleUser) return;
+    const applicant = pendingGoogleUser || (user?.email ? {name:user.name,email:user.email} : null);
+    if (!applicant) return;
 
     let targetCompany = companies.find(c => c.id === companyId);
-
-    if (!targetCompany && companyId === 'my-company') {
-      const defaultCompany: Company = {
-        id: 'my-company',
-        name: 'Office Boy Test Company',
-        createdAt: new Date().toLocaleDateString('en-GB'),
-        ownerEmail: 'admin@officeboy.com',
-        invitedEmails: [pendingGoogleUser.email.toLowerCase()]
-      };
-      targetCompany = defaultCompany;
-      if (isSupabaseInitialized()) {
-        try {
-          await saveDoc('companies', 'my-company', defaultCompany);
-        } catch (e) {
-          console.error("Error creating default company in Supabase:", e);
-        }
-      } else {
-        setCompanies(prev => [...prev, defaultCompany]);
-      }
+    if (isD1Initialized()) {
+      try { targetCompany = await fetchDoc('companies',companyId); }
+      catch { return alert('Reconnect to verify the company invitation.'); }
+    }
+    const email = applicant.email.trim().toLowerCase();
+    if (!email || !targetCompany?.invitedEmails?.some(address => address.trim().toLowerCase() === email)) {
+      return alert('No matching company invitation. Ask the administrator to check your email address.');
     }
 
     const staffId = `s-${Date.now()}`;
     const newStaffMember: Staff = {
       id: staffId,
-      name: pendingGoogleUser.name,
-      username: pendingGoogleUser.email,
+      name: applicant.name,
+      username: applicant.email,
       role: 'Staff',
-      email: pendingGoogleUser.email,
+      email: applicant.email,
       specialization: 'Generalist',
       companyId: companyId,
       permissions: { ...DEFAULT_STAFF_PERMISSIONS }
     };
 
-    if (isSupabaseInitialized()) {
+    if (isD1Initialized()) {
       try {
         await saveDoc('staff', staffId, newStaffMember, companyId);
         if (targetCompany) {
-          const updatedInvited = (targetCompany.invitedEmails || []).filter(e => e.toLowerCase() !== pendingGoogleUser.email.toLowerCase());
+          const updatedInvited = (targetCompany.invitedEmails || []).filter(e => e.toLowerCase() !== applicant.email.toLowerCase());
           await saveDoc('companies', companyId, { ...targetCompany, invitedEmails: updatedInvited });
         }
       } catch (e) {
-        console.error("Error saving joined staff to Supabase:", e);
+        return alert("Could not save the invitation. Reconnect and try again.");
       }
     } else {
       setStaffList(prev => [...prev, newStaffMember]);
       if (targetCompany) {
         setCompanies(prev => prev.map(c => c.id === companyId ? {
           ...c,
-          invitedEmails: (c.invitedEmails || []).filter(e => e.toLowerCase() !== pendingGoogleUser.email.toLowerCase())
+          invitedEmails: (c.invitedEmails || []).filter(e => e.toLowerCase() !== applicant.email.toLowerCase())
         } : c));
       }
     }
 
     const loggedInUser: User = {
       id: staffId,
-      name: pendingGoogleUser.name,
-      username: pendingGoogleUser.email,
+      name: applicant.name,
+      username: applicant.email,
       role: 'Staff',
-      email: pendingGoogleUser.email,
+      email: applicant.email,
       permissions: { ...DEFAULT_STAFF_PERMISSIONS },
       companyId: companyId
     };
@@ -3039,14 +2654,6 @@ export default function App() {
 
     setPendingGoogleUser(null);
     setShowActivationScreen(false);
-  };
-
-  const handleQuickSwitchUser = (selectedUser: User) => {
-    setUser(selectedUser);
-    if (selectedUser.companyId) {
-      setActiveCompanyId(selectedUser.companyId);
-    }
-    localStorage.setItem('remembered-user-id', selectedUser.id);
   };
 
   const handleUpdateProfile = (name: string, psw: string, photoURL?: string) => {
@@ -3069,7 +2676,8 @@ export default function App() {
     setShowProfileSettingsModal(false);
   };
 
-  const handleResetEverything = () => {
+  const handleResetEverything = async () => {
+    if (window.electronAPI && !await window.electronAPI.backupCheckpoint('reset')) return;
     setCompanyData({});
     setAttendance([]);
     setReports([]);
@@ -3082,6 +2690,7 @@ export default function App() {
   };
 
   const handleOnboardingCompanyCreated = (newCompany: Company) => {
+    if (!newCompany.ownerEmail && user?.email) newCompany = { ...newCompany, ownerEmail: user.email };
     setCompaniesState(prev => [...prev, newCompany]);
     setActiveCompanyId(newCompany.id);
     setCompanyData(prev => ({
@@ -3093,38 +2702,31 @@ export default function App() {
       setUser(updatedUser);
       localStorage.setItem('remembered-user', JSON.stringify(updatedUser));
     }
-    if (isSupabaseInitialized()) {
+    if (isD1Initialized()) {
       saveDoc('companies', newCompany.id, newCompany).catch(err => console.error("Error saving new company:", err));
     }
   };
 
   const handleDeleteProfile = async () => {
-    if (!user) return;
+    if (!user || !allowed) return;
 
     const confirmDelete = window.confirm(
       "WARNING: This will permanently delete your account, company, and all associated workspace data (tasks, clients, invoices, staff) from the database. This action CANNOT be undone.\n\nAre you sure you want to proceed?"
     );
     if (!confirmDelete) return;
+    if (window.electronAPI && !await window.electronAPI.backupCheckpoint('delete')) return;
 
     setIsSyncing(true);
     try {
-      if (isSupabaseInitialized()) {
+      if (isD1Initialized()) {
         if (user.role === 'Admin') {
           if (activeCompanyId) {
-            // Delete all company data from office_boy_data
-            const { error: dataError } = await supabase
-              .from('office_boy_data')
-              .delete()
-              .eq('company_id', activeCompanyId);
-
-            if (dataError) console.error("Error deleting company data:", dataError);
-
-            // Delete the company record itself
-            await deleteDoc('companies', activeCompanyId);
+            // Never clear this device when there is no verified cloud deletion endpoint.
+            throw Error('Company deletion requires a verified server-side operation. No records were deleted.');
           }
         } else if (user.role === 'Staff') {
           // Delete staff member record
-          await deleteDoc('staff', user.id);
+          await deleteDoc('staff', user.id, user.companyId);
 
           // Remove them from company's invited list if present
           if (activeCompanyId) {
@@ -3245,7 +2847,7 @@ export default function App() {
 
     if (tabId === 'billing-ledger') {
       setActiveTab('billing');
-      setBillingSubTab('ledger');
+      setBillingSubTab(modules.ledger ? 'ledger' : 'invoices');
     } else if (tabId === 'billing') {
       setActiveTab('billing');
       setBillingSubTab('invoices');
@@ -3473,15 +3075,13 @@ export default function App() {
   }
 
   // Licensing & Subscription Checks
-  const isSuperAdminUser = user ? authService.isSuperAdmin(user) : false;
-  const isGuestOrDemoUser = user ? (
-    (user.email || user.username || '').toLowerCase().includes('guest') ||
-    (user.email || user.username || '').toLowerCase().includes('demo') ||
-    (user.email || user.username || '').toLowerCase().includes('reviewer') ||
-    (user.email || user.username || '').toLowerCase().includes('playstore') ||
-    (user.email || user.username || '').toLowerCase().includes('test')
-  ) : false;
-  const isUserLicensed = isGuestOrDemoUser || subscriptionInfo?.licenseStatus === 'Active' || (user ? localStorage.getItem(`license_status_${user.id}`) === 'Active' : false);
+  const accountEmail = normalize(user?.email || user?.username || '');
+  const isSuperAdminUser = !!user && authService.isSuperAdmin(user) &&
+    !!auth?.currentUser?.emailVerified && normalize(auth.currentUser.email || '') === accountEmail;
+  const isGuestOrDemoUser = reviewer(accountEmail) && DEMO_COMPANIES.some(c => c.id === activeCompanyId);
+  const isUserLicensed = isGuestOrDemoUser || (subscriptionInfo?.uid === user?.id &&
+    subscriptionInfo?.licenseStatus === 'Active' && normalize(subscriptionInfo.email) === accountEmail &&
+    Date.now() < (subscriptionInfo.validUntil || 0));
 
   // 3. Subscription selection and dynamic UPI payment page (for unlicensed normal users)
   if (!isPopout && user && !isSuperAdminUser && !isUserLicensed) {
@@ -3491,7 +3091,9 @@ export default function App() {
         uid={user.id}
         name={user.name}
         onActivated={(key) => {
-          checkLicenseStatus(user);
+          if (key === 'DEMO-FREE-REVIEWER-LICENSE') {
+            void performLocalOfflineAuth({email:'guest.reviewer@officeboy.nexus',name:'Google Play Reviewer'});
+          } else void checkLicenseStatus(user);
         }}
         onLogout={handleLogout}
       />
@@ -3527,13 +3129,14 @@ export default function App() {
     return (
       <div className="fixed inset-0 z-50 bg-white overflow-hidden flex flex-col w-screen h-screen">
         <DocumentDesigner
-          initialMode={designerConfig.mode}
+          key={scopeId+String(modules.payroll)}
+          initialMode={modules.payroll ? designerConfig.mode : 'invoice'}
           invoices={invoices}
           setInvoices={setInvoices}
           clients={clients}
           setClients={setClients}
           staffList={staffList}
-          payroll={payroll}
+          payroll={modules.payroll ? payroll : []}
           setPayroll={setPayroll}
           companies={companies}
           setCompanies={setCompanies}
@@ -3592,7 +3195,7 @@ export default function App() {
 
     switch (activeTab) {
       case 'dashboard':
-        return <Dashboard
+        return <Dashboard companyId={scopeId} newsEnabled={modules.news}
           onNewTaskClick={() => handleSelectTab('tasks')}
           onViewTasksClick={() => handleSelectTab('tasks')}
           onViewBillingClick={() => handleSelectTab('billing')}
@@ -3611,6 +3214,8 @@ export default function App() {
         />;
       case 'clients':
         return <Clients
+          searchId={searchTarget?.company === scopeId && searchTarget.tab === 'clients' ? searchTarget.id : undefined}
+          onSearchHandled={setSearchTarget}
           clients={clients}
           setClients={setClients}
           userRole={user.role}
@@ -3687,7 +3292,7 @@ export default function App() {
           companies={companies}
           setCompanies={setCompanies}
           activeCompanyId={activeCompanyId}
-          payroll={payroll}
+          payroll={modules.payroll ? payroll : []}
           setPayroll={setPayroll}
           transactions={transactions}
           setTransactions={setTransactions}
@@ -3719,7 +3324,13 @@ export default function App() {
           userRole={user.role}
         />;
       case 'settings':
-        return <SettingsPage
+        return <SettingsPage key={scopeId}
+          workspaceTools={allowed && user.role==='Admin' && dbLoaded ? <WorkspaceTools
+            key={scopeId} clients={clients} tasks={tasks} invoices={invoices} staff={staffList}
+            bin={companyData[scopeId]?.removedTasks || []}
+            restore={task=>setTasks(old=>old.some(t=>t.id===task.id)?old:[task,...old])}
+            add={batch=>setClients(old=>[...old,...batch],false)}
+          /> : null}
           currentUser={user}
           staffList={staffList}
           setStaffList={setStaffList}
@@ -3735,11 +3346,10 @@ export default function App() {
           onClearInvoices={() => setInvoices([])}
           onClearTransactions={() => setTransactions([])}
           onOpenSuperAdmin={() => setShowSuperAdminPortal(true)}
-          onImportDummyData={handleImportDummyData}
           onLaunchDesigner={(mode) => setDesignerConfig({ isOpen: true, mode: mode || 'invoice' })}
         />;
       default:
-        return <Dashboard
+        return <Dashboard companyId={scopeId} newsEnabled={modules.news}
           onNewTaskClick={() => handleSelectTab('tasks')}
           onViewTasksClick={() => handleSelectTab('tasks')}
           onViewBillingClick={() => handleSelectTab('billing')}
@@ -3763,50 +3373,26 @@ export default function App() {
     }
   };
 
-  const activeCompany = companies.find(c => c.id === activeCompanyId) || companies[0];
+  const activeCompany = allowed ? selectedCompany : undefined;
 
-  const searchResults = (() => {
-    if (!globalSearchQuery.trim()) return null;
-    const q = globalSearchQuery.toLowerCase();
-
-    const showClients = !user || user.role === 'Admin' || user.permissions?.clients;
-    const showBilling = !user || user.role === 'Admin' || user.permissions?.billing;
-
-    const visibleTasks = !user || user.role === 'Admin'
-      ? tasks
-      : tasks.filter(t =>
-        t.assignedStaffId === user.id ||
-        t.assignedStaffIds?.includes(user.id) ||
-        t.verificationCheckerId === user.id ||
-        t.tickets?.some(ticket => ticket.assignedTo === user.id)
-      );
-
-    const matchedClients = showClients
-      ? clients.filter(c =>
-        c.name.toLowerCase().includes(q) ||
-        (c.gstNumber && c.gstNumber.toLowerCase().includes(q))
-      ).slice(0, 3)
-      : [];
-
-    const matchedTasks = visibleTasks.filter(t =>
-      t.title.toLowerCase().includes(q) ||
-      t.type.toLowerCase().includes(q)
-    ).slice(0, 3);
-
-    const matchedInvoices = showBilling
-      ? invoices.filter(i =>
-        i.invoiceNumber.toLowerCase().includes(q) ||
-        i.amount.toString().includes(q)
-      ).slice(0, 3)
-      : [];
-
-    return {
-      clients: matchedClients,
-      tasks: matchedTasks,
-      invoices: matchedInvoices,
-      hasResults: matchedClients.length > 0 || matchedTasks.length > 0 || matchedInvoices.length > 0
-    };
-  })();
+  const searchable = searchScope(allowed && (isCommandPaletteOpen || globalSearchQuery.trim()) ? user : null,
+    clients, tasks, invoices, staffList);
+  const searchResults = headerResults(searchable, globalSearchQuery);
+  const openResult = (tab: SearchTarget['tab'], id: string) => {
+    if (!searchable.canVisit(tab)) return;
+    handleSelectTab(tab);
+    if (tab === 'billing') {
+      const invoice = searchable.invoices.find(row => row.id === id);
+      if (invoice) setBillingFilterQuery(invoice.invoiceNumber);
+    } else {
+      setSearchTarget({tab, id, company: scopeId});
+    }
+  };
+  const closeSearch = () => {
+    setGlobalSearchQuery('');
+    setIsSearchOpen(false);
+    requestAnimationFrame(() => searchButton.current?.focus());
+  };
 
   const renderPoppedOutContent = () => {
     const hash = window.location.hash;
@@ -3836,6 +3422,8 @@ export default function App() {
       let title = 'Table Viewer';
       let component = null;
 
+      if ((type==='ledger' && !modules.ledger) || (type==='payroll' && !modules.payroll))
+        return <div className="p-4 text-xs text-slate-500">This module is turned off for this company.</div>;
       switch (type) {
         case 'ledger':
           title = 'Ledger Transactions Table';
@@ -3873,7 +3461,7 @@ export default function App() {
             companies={companies}
             setCompanies={setCompanies}
             activeCompanyId={activeCompanyId}
-            payroll={payroll}
+            payroll={modules.payroll ? payroll : []}
             setPayroll={setPayroll}
             transactions={transactions}
             setTransactions={setTransactions}
@@ -3899,7 +3487,7 @@ export default function App() {
             companies={companies}
             setCompanies={setCompanies}
             activeCompanyId={activeCompanyId}
-            payroll={payroll}
+            payroll={modules.payroll ? payroll : []}
             setPayroll={setPayroll}
             transactions={transactions}
             setTransactions={setTransactions}
@@ -3925,7 +3513,7 @@ export default function App() {
             companies={companies}
             setCompanies={setCompanies}
             activeCompanyId={activeCompanyId}
-            payroll={payroll}
+            payroll={modules.payroll ? payroll : []}
             setPayroll={setPayroll}
             transactions={transactions}
             setTransactions={setTransactions}
@@ -3951,7 +3539,7 @@ export default function App() {
             companies={companies}
             setCompanies={setCompanies}
             activeCompanyId={activeCompanyId}
-            payroll={payroll}
+            payroll={modules.payroll ? payroll : []}
             setPayroll={setPayroll}
             transactions={transactions}
             setTransactions={setTransactions}
@@ -3977,7 +3565,7 @@ export default function App() {
             companies={companies}
             setCompanies={setCompanies}
             activeCompanyId={activeCompanyId}
-            payroll={payroll}
+            payroll={modules.payroll ? payroll : []}
             setPayroll={setPayroll}
             transactions={transactions}
             setTransactions={setTransactions}
@@ -4118,13 +3706,7 @@ export default function App() {
 
   // If running natively on Android via Capacitor or if explicitly navigated to #runner
   if (Capacitor.isNativePlatform() || window.location.hash === '#runner') {
-    const isGuestOrReviewer = isGuestOrDemoUser || (user?.email && (
-      user.email.toLowerCase().includes('guest') ||
-      user.email.toLowerCase().includes('reviewer') ||
-      user.email.toLowerCase().includes('demo') ||
-      user.email.toLowerCase().includes('playstore') ||
-      user.email.toLowerCase().includes('test')
-    )) || activeCompanyId === 'comp-demo-guest' || activeCompanyId === 'comp-demo-apex';
+    const isGuestOrReviewer = isGuestOrDemoUser || DEMO_COMPANIES.some(c => c.id === activeCompanyId);
 
     const runnerCompanies = isGuestOrReviewer ? DEMO_COMPANIES : (companies.length > 0 ? companies : DEMO_COMPANIES);
     const runnerActiveCompanyId = isGuestOrReviewer 
@@ -4320,7 +3902,7 @@ export default function App() {
           <div className="flex items-center gap-4 shrink-0" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
 
             {/* Sync live status dot & Force Sync button */}
-            {isSupabaseInitialized() && (
+            {isD1Initialized() && (
               <div className="flex items-center gap-1.5 select-none">
                 <div
                   className={cn(
@@ -4375,15 +3957,22 @@ export default function App() {
                 <input
                   type="text"
                   autoFocus
+                  ref={searchInput}
+                  aria-label="Search clients, tasks and invoices"
+                  onKeyDown={event => {
+                    if (event.key === 'Escape' && !event.nativeEvent.isComposing) closeSearch();
+                  }}
                   placeholder="Search..."
                   value={globalSearchQuery}
                   onChange={(e) => setGlobalSearchQuery(e.target.value)}
-                  onBlur={() => { if (!globalSearchQuery) setIsSearchOpen(false); }}
+                  onBlur={() => { if (!globalSearchQuery.trim()) setIsSearchOpen(false); }}
                   className="bg-transparent text-white text-xs outline-none w-36 placeholder:text-white/40 font-semibold"
                 />
                 {globalSearchQuery && (
                   <button
-                    onClick={() => setGlobalSearchQuery('')}
+                    type="button"
+                    aria-label="Clear search"
+                    onClick={() => { setGlobalSearchQuery(''); searchInput.current?.focus(); }}
                     className="p-0.5 hover:bg-white/10 rounded-md text-white/60 hover:text-white transition-all ml-1"
                   >
                     <X className="w-3 h-3" />
@@ -4409,7 +3998,7 @@ export default function App() {
                                 <button
                                   key={c.id}
                                   onClick={() => {
-                                    handleSelectTab('clients');
+                                    openResult('clients', c.id);
                                     setGlobalSearchQuery('');
                                     setIsSearchOpen(false);
                                   }}
@@ -4452,7 +4041,7 @@ export default function App() {
                                 <button
                                   key={i.id}
                                   onClick={() => {
-                                    handleSelectTab('billing');
+                                    openResult('billing', i.id);
                                     setGlobalSearchQuery('');
                                     setIsSearchOpen(false);
                                   }}
@@ -4472,6 +4061,7 @@ export default function App() {
               </div>
             ) : (
               <button
+                ref={searchButton}
                 onClick={() => setIsSearchOpen(true)}
                 className="p-2 text-[#ffd133] hover:bg-white/10 rounded-full transition-all relative active:scale-95"
                 title="Search"
@@ -4603,50 +4193,6 @@ export default function App() {
                       </button>
                     </div>
 
-                    <div className="border-t border-slate-100 pt-2 px-3 pb-1">
-                      <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">Quick Switch Profile</p>
-                    </div>
-
-                    <div className="max-h-48 overflow-y-auto px-1 space-y-0.5">
-                      {(() => {
-                        const savedAdminRaw = localStorage.getItem('admin-user-profile');
-                        let customMockUsers = [...mockUsers];
-                        if (savedAdminRaw) {
-                          try {
-                            const savedAdmin = JSON.parse(savedAdminRaw);
-                            customMockUsers = customMockUsers.map(u => u.id === savedAdmin.id ? savedAdmin : u);
-                          } catch (e) {
-                            console.error("Error parsing saved admin profile:", e);
-                          }
-                        }
-                        const switchableUsers = [...customMockUsers, ...staffList];
-                        return switchableUsers.map((u) => {
-                          const isCurrent = u.id === user.id;
-                          return (
-                            <button
-                              key={u.id}
-                              onClick={() => {
-                                handleQuickSwitchUser(u);
-                                setIsProfileDropdownOpen(false);
-                              }}
-                              className={cn(
-                                "w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left text-xs transition-all hover:bg-[#215893]/5",
-                                isCurrent ? "bg-[#215893]/5 text-[#215893] font-bold" : "text-slate-600 font-semibold"
-                              )}
-                            >
-                              <div className="w-6 h-6 rounded-md overflow-hidden bg-slate-100 flex-shrink-0 border border-slate-200">
-                                <img src={getProfilePhoto(u)} alt={u.name} className="w-full h-full object-cover" />
-                              </div>
-                              <div className="flex-1 min-w-0">
-                                <p className="truncate leading-tight">{u.name}</p>
-                                <p className="text-[8px] text-slate-400 font-medium uppercase tracking-wider leading-none mt-0.5">{u.role}</p>
-                              </div>
-                              {isCurrent && <Check className="w-3.5 h-3.5 text-[#215893] stroke-[3px] flex-shrink-0" />}
-                            </button>
-                          );
-                        });
-                      })()}
-                    </div>
                   </div>
                 </>
               )}
@@ -4767,7 +4313,7 @@ export default function App() {
                     "h-7 flex items-center gap-1.5 px-2.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider border transition-all duration-300 cursor-pointer",
                     realtimeStatus === 'connected' && "bg-emerald-50 text-emerald-700 border-emerald-100",
                     realtimeStatus === 'connecting' && "bg-amber-50 text-amber-700 border-amber-100 animate-pulse",
-                    (realtimeStatus === 'disconnected' || realtimeStatus === 'error' || !isSupabaseInitialized()) && "bg-rose-50 text-rose-700 border-rose-100"
+                    (realtimeStatus === 'disconnected' || realtimeStatus === 'error' || !isD1Initialized()) && "bg-rose-50 text-rose-700 border-rose-100"
                   )}
                   onClick={() => {
                     setFirebaseConfigOpen(true);
@@ -4782,12 +4328,12 @@ export default function App() {
                     "w-1.5 h-1.5 rounded-full shrink-0",
                     realtimeStatus === 'connected' && "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]",
                     realtimeStatus === 'connecting' && "bg-amber-500",
-                    (realtimeStatus === 'disconnected' || realtimeStatus === 'error' || !isSupabaseInitialized()) && "bg-rose-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]"
+                    (realtimeStatus === 'disconnected' || realtimeStatus === 'error' || !isD1Initialized()) && "bg-rose-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]"
                   )} />
                   <span className="hidden sm:inline text-[9px]">
                     {realtimeStatus === 'connected' && 'Live'}
                     {realtimeStatus === 'connecting' && 'Connecting'}
-                    {(realtimeStatus === 'disconnected' || realtimeStatus === 'error' || !isSupabaseInitialized()) && (
+                    {(realtimeStatus === 'disconnected' || realtimeStatus === 'error' || !isD1Initialized()) && (
                       syncQueueSize > 0 ? `${syncQueueSize} Pending` : 'Offline'
                     )}
                   </span>
@@ -5012,52 +4558,6 @@ export default function App() {
                         </button>
                       </div>
 
-                      {/* Quick Switch Title */}
-                      <div className="border-t border-slate-100 pt-2 px-3 pb-1">
-                        <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">Quick Switch Profile</p>
-                      </div>
-
-                      {/* Users list for quick switch */}
-                      <div className="max-h-48 overflow-y-auto px-1 space-y-0.5">
-                        {(() => {
-                          const savedAdminRaw = localStorage.getItem('admin-user-profile');
-                          let customMockUsers = [...mockUsers];
-                          if (savedAdminRaw) {
-                            try {
-                              const savedAdmin = JSON.parse(savedAdminRaw);
-                              customMockUsers = customMockUsers.map(u => u.id === savedAdmin.id ? savedAdmin : u);
-                            } catch (e) {
-                              console.error("Error parsing saved admin profile:", e);
-                            }
-                          }
-                          const switchableUsers = [...customMockUsers, ...staffList];
-                          return switchableUsers.map((u) => {
-                            const isCurrent = u.id === user.id;
-                            return (
-                              <button
-                                key={u.id}
-                                onClick={() => {
-                                  handleQuickSwitchUser(u);
-                                  setIsProfileDropdownOpen(false);
-                                }}
-                                className={cn(
-                                  "w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left text-xs transition-all hover:bg-slate-50",
-                                  isCurrent ? "bg-[#215893]/5 text-[#215893] font-bold" : "text-slate-600 font-semibold"
-                                )}
-                              >
-                                <div className="w-6 h-6 rounded-md overflow-hidden bg-slate-100 flex-shrink-0 border border-slate-200">
-                                  <img src={getProfilePhoto(u)} alt={u.name} className="w-full h-full object-cover" />
-                                </div>
-                                <div className="flex-1 min-w-0">
-                                  <p className="truncate leading-tight">{u.name}</p>
-                                  <p className="text-[8px] text-slate-400 font-medium uppercase tracking-wider leading-none mt-0.5">{u.role}</p>
-                                </div>
-                                {isCurrent && <Check className="w-3.5 h-3.5 text-[#215893] stroke-[3px] flex-shrink-0" />}
-                              </button>
-                            );
-                          });
-                        })()}
-                      </div>
                     </div>
                   </>
                 )}
@@ -5101,7 +4601,7 @@ export default function App() {
           <div className="p-10 max-w-[1400px] mx-auto">
             <AnimatePresence mode="wait">
               <motion.div
-                key={activeTab + (selectedTaskId ? `-${selectedTaskId}` : '')}
+                key={scopeId + '-' + activeTab + (selectedTaskId ? `-${selectedTaskId}` : '')}
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -10 }}
@@ -5617,7 +5117,7 @@ export default function App() {
       <DesktopPairingModal
         isOpen={showDesktopPairingModal}
         onClose={() => setShowDesktopPairingModal(false)}
-        currentUserEmail={user?.email || activeCompany?.ownerEmail || user?.username}
+        currentUserEmail={user?.email || user?.username}
         currentUserName={user?.name}
         currentUserRole={user?.role}
         activeCompanyId={activeCompanyId}
@@ -5648,7 +5148,7 @@ export default function App() {
               setStaffListState(prev => prev.map(s => s.id === user.id ? { ...s, pin: pin } : s));
             }
 
-            if (isSupabaseInitialized()) {
+            if (isD1Initialized()) {
               try {
                 if (user.role === 'Admin' && activeCompanyId) {
                   await mergeAndSaveDoc('companies', activeCompanyId, { adminPin: pin });
@@ -5656,7 +5156,7 @@ export default function App() {
                   await mergeAndSaveDoc('staff', user.id, { pin: pin }, user.companyId);
                 }
               } catch (e) {
-                console.error("Error saving PIN to Supabase:", e);
+                console.error("Error saving PIN to Cloudflare D1:", e);
               }
             }
             setShowCreatePinScreen(false);
@@ -5681,21 +5181,22 @@ export default function App() {
       <CommandPalette
         isOpen={isCommandPaletteOpen}
         onClose={() => setIsCommandPaletteOpen(false)}
-        clients={clients}
-        tasks={tasks}
-        invoices={invoices}
-        staffList={staffList}
+        clients={searchable.clients}
+        tasks={searchable.tasks}
+        invoices={searchable.invoices}
+        staffList={searchable.staff}
+        canVisit={searchable.canVisit}
         onSelectTab={(tab) => handleSelectTab(tab as any)}
         onSelectTask={(taskId) => {
           setActiveTab('tasks');
           setSelectedTaskId(taskId);
         }}
-        onSelectClient={() => handleSelectTab('clients')}
+        onSelectClient={id => openResult('clients', id)}
+        onSelectInvoice={id => openResult('billing', id)}
       />
 
       {/* Floating Mascot AI Chatbot Mayoori */}
-      {/* Floating Mascot AI Chatbot Mayoori */}
-      {!showSplash && (() => {
+      {allowed && modules.mayoori && !showSplash && (() => {
         const customKey = (localStorage.getItem('user-gemini-key') || '').trim();
         const companyKey = (activeCompany?.geminiApiKey || '').trim();
         const envKey = (process.env.GEMINI_API_KEY || '').trim();

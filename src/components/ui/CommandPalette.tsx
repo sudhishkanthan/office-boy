@@ -9,6 +9,8 @@ interface CommandPaletteProps {
   tasks: Task[];
   invoices: Invoice[];
   staffList: Staff[];
+  canVisit: (tab: string) => boolean;
+  onSelectInvoice: (id: string) => void;
   onSelectTab: (tab: string) => void;
   onSelectTask?: (taskId: string) => void;
   onSelectClient?: (clientId: string) => void;
@@ -24,7 +26,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   tasks = [],
   invoices = [],
   staffList = [],
-  onSelectTab,
+  canVisit, onSelectInvoice, onSelectTab,
   onSelectTask,
   onSelectClient,
   onOpenNewInvoice,
@@ -35,29 +37,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const listId = React.useId();
+  const selectedRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (isOpen) {
-      setQuery('');
-      setSelectedIndex(0);
-      setTimeout(() => inputRef.current?.focus(), 50);
-    }
+    if (!isOpen) return;
+    const previous = document.activeElement as HTMLElement | null;
+    setQuery('');
+    setSelectedIndex(0);
+    inputRef.current?.focus();
+    return () => { if (previous?.isConnected) previous.focus(); };
   }, [isOpen]);
 
-  // Handle Ctrl+K / Cmd+K global shortcut
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        if (isOpen) {
-          onClose();
-        } else {
-          // Trigger open via parent state
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+    if (isOpen) selectedRef.current?.scrollIntoView({block:'nearest'});
+  }, [selectedIndex, query, isOpen]);
 
   if (!isOpen) return null;
 
@@ -114,7 +107,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     { id: 'settings', label: 'App Settings & Database', icon: <Settings className="w-4 h-4 text-slate-500" /> }
   ];
 
-  navTabs.forEach(t => {
+  navTabs.filter(tab => canVisit(tab.id)).forEach(t => {
     items.push({
       id: `nav-${t.id}`,
       category: 'Navigation',
@@ -141,8 +134,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         subtitle: `${c.type} • ${c.email || c.phone || 'Client'}`,
         icon: <Users className="w-4 h-4 text-purple-500" />,
         action: () => {
-          onSelectTab('clients');
           if (onSelectClient) onSelectClient(c.id);
+          else onSelectTab('clients');
           onClose();
         }
       });
@@ -182,7 +175,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         subtitle: `${clientName} • ₹${i.amount} • ${i.status}`,
         icon: <FileText className="w-4 h-4 text-blue-500" />,
         action: () => {
-          onSelectTab('billing');
+          onSelectInvoice(i.id);
           onClose();
         }
       });
@@ -205,10 +198,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   }
 
   const filteredItems = q
-    ? items.filter(item => item.title.toLowerCase().includes(q) || item.subtitle?.toLowerCase().includes(q) || item.category.toLowerCase().includes(q))
+    ? items.filter(item => !["Actions", "Navigation"].includes(item.category) || item.title.toLowerCase().includes(q) || item.subtitle?.toLowerCase().includes(q) || item.category.toLowerCase().includes(q))
     : items;
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setSelectedIndex(prev => (prev + 1) % Math.max(1, filteredItems.length));
@@ -234,6 +228,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <Search className="w-5 h-5 text-slate-400 shrink-0" />
           <input
             ref={inputRef}
+            role="combobox"
+            aria-label="Search commands and records"
+            aria-expanded={true}
+            aria-controls={listId}
+            aria-activedescendant={filteredItems[selectedIndex] ? listId + '-' + selectedIndex : undefined}
             type="text"
             placeholder="Type a command or search clients, tasks, invoices... (Press Esc to close)"
             value={query}
@@ -242,7 +241,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             className="w-full bg-transparent text-sm font-semibold text-slate-800 placeholder-slate-400 outline-none"
           />
           {query && (
-            <button onClick={() => setQuery('')} className="p-1 hover:bg-slate-200/50 rounded-lg text-slate-400 hover:text-slate-600">
+            <button type="button" aria-label="Clear search" onClick={() => {
+              setQuery('');
+              setSelectedIndex(0);
+              inputRef.current?.focus();
+            }} className="p-1 hover:bg-slate-200/50 rounded-lg text-slate-400 hover:text-slate-600">
               <X className="w-4 h-4" />
             </button>
           )}
@@ -253,7 +256,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         </div>
 
         {/* Results List */}
-        <div className="max-h-96 overflow-y-auto p-2 space-y-1">
+        <div id={listId} role="listbox" aria-label="Search results" className="max-h-96 overflow-y-auto p-2 space-y-1">
           {filteredItems.length === 0 ? (
             <div className="p-8 text-center text-slate-400 text-xs font-medium">
               No matching commands, clients, or tasks found for "{query}"
@@ -264,6 +267,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               return (
                 <div
                   key={item.id}
+                  id={listId + '-' + idx}
+                  ref={isSelected ? selectedRef : undefined}
+                  role="option"
+                  aria-selected={isSelected}
                   onClick={() => item.action()}
                   onMouseEnter={() => setSelectedIndex(idx)}
                   className={`flex items-center justify-between px-3 py-2.5 rounded-xl cursor-pointer transition-all ${

@@ -8,7 +8,6 @@ import {
   CornerDownRight, Edit3, MoreHorizontal, Sparkles, Share2, Info, Bell,
   HelpCircle, History, Copy, Lock, FileQuestion, ShieldCheck
 } from 'lucide-react';
-import { supabase } from '../lib/supabase';
 import { 
   Task, Ticket, TicketPriority, ChatMessage, ChatAttachment, Client, Staff, 
   UserRole, User as UserType, AppDocument, TaskStatus, Company, Workflow,
@@ -17,7 +16,7 @@ import {
 import { cn } from '../lib/utils';
 import CustomSelect from './ui/CustomSelect';
 import { isInappropriateContent } from '../lib/workdesk';
-import { validateWorkflowTransition } from '../lib/workflow';
+import { statusProgress, validateWorkflowTransition } from '../lib/workflow';
 import { getValidGoogleToken } from '../lib/googleDrive';
 
 const statusColorsMap: Record<TaskStatus, string> = {
@@ -821,7 +820,7 @@ export default function TaskDetail({
                     return;
                   }
                   setValidationError(null);
-                  const progress = newStatus === 'Completed' ? 100 : task.progress;
+                  const progress = statusProgress(newStatus);
                   handleUpdateField(
                     { status: newStatus, progress },
                     'Status Change',
@@ -926,7 +925,7 @@ export default function TaskDetail({
                   <CustomSelect
                     size="sm"
                     value={task.verificationStatus || 'Pending'}
-                    disabled={currentUser.role !== 'Admin' && task.verificationCheckerId !== currentUser.id}
+                    disabled={task.verificationCheckerId !== currentUser.id}
                     onChange={(val) => {
                       const newVerStatus = val as any;
                       handleUpdateField({ verificationStatus: newVerStatus });
@@ -2082,7 +2081,7 @@ export default function TaskDetail({
                 <div>
                   <div className="flex items-center gap-2">
                     <h4 className="font-black text-xs uppercase tracking-widest text-white">
-                      Immutable Compliance Audit Trail
+                      Task Audit Trail
                     </h4>
                     <span className="px-2 py-0.5 rounded-full text-[8px] font-black bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 uppercase">
                       Tamper-Evident

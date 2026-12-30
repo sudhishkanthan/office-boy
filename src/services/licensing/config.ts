@@ -1,7 +1,9 @@
-import { SubscriptionPlan } from './types';
+import type { SubscriptionPlan } from './types';
 
 // Configurable pricing and payment details for testing/production
 export const LICENSING_CONFIG = {
+  offlineGraceHours: 24,
+  reviewerEmails: ['guest.reviewer@officeboy.nexus', 'guest.runner@officeboy.nexus'],
   upiId: 'sudhishkenth-1@okaxis',
   payeeName: 'Office Boy Licensing',
   superAdmins: [

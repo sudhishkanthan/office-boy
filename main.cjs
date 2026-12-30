@@ -1169,79 +1169,64 @@ ipcMain.handle('open-google-drive-sync-folder', async () => {
   }
 });
 
-const getBackupsDir = () => {
-  const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
-  const baseDir = isDev ? app.getAppPath() : path.dirname(process.execPath);
-  const backupsPath = path.join(baseDir, 'backups');
-  if (!fs.existsSync(backupsPath)) {
-    fs.mkdirSync(backupsPath, { recursive: true });
-  }
-  return backupsPath;
-};
+const { createStore, decode } = require('./backup.cjs');
+const workspace = createStore(app.getPath('userData'));
 
-const performHourlyBackup = (data) => {
+let saveWarning = false;
+
+function checkpoint(reason) {
   try {
-    const dataPath = getStoragePath();
-    if (data) {
-      fs.writeFileSync(dataPath, JSON.stringify(data, null, 2), 'utf-8');
-    } else if (!fs.existsSync(dataPath)) {
-      return;
-    }
-
-    const currentContent = data ? JSON.stringify(data, null, 2) : fs.readFileSync(dataPath, 'utf-8');
-    const backupsDir = getBackupsDir();
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 13);
-    const backupFilePath = path.join(backupsDir, `office-boy-data-${timestamp}h.json`);
-
-    fs.writeFileSync(backupFilePath, currentContent, 'utf-8');
-    console.log(`[Hourly Backup] Automated local disk backup created: ${backupFilePath}`);
-
-    // Retain past 48 hourly backups to prevent disk bloat
-    const files = fs.readdirSync(backupsDir);
-    const backupFiles = files
-      .filter(f => f.startsWith('office-boy-data-') && f.endsWith('.json'))
-      .map(f => ({ name: f, time: fs.statSync(path.join(backupsDir, f)).mtimeMs }))
-      .sort((a, b) => b.time - a.time);
-
-    if (backupFiles.length > 48) {
-      for (let i = 48; i < backupFiles.length; i++) {
-        fs.unlinkSync(path.join(backupsDir, backupFiles[i].name));
-      }
-    }
-  } catch (e) {
-    console.error("[Hourly Backup] Error creating automated backup:", e);
+    if (!workspace.backup(reason) && reason !== 'update') throw Error('No workspace saved yet.');
+    return true;
+  } catch (error) {
+    console.error('[Backup]', error);
+    dialog.showErrorBox('Office Boy backup failed', error.message);
+    return false;
   }
-};
+}
 
-// Scheduled hourly backup timer (runs every 60 minutes)
-setInterval(() => {
-  console.log("[Hourly Backup] Executing scheduled 1-hour automated local disk backup...");
-  performHourlyBackup(null);
-}, 60 * 60 * 1000);
+function restoreAtStartup() {
+  const selected = dialog.showOpenDialogSync({
+    title: 'Restore Office Boy backup', defaultPath: workspace.dir,
+    properties: ['openFile'], filters: [{name:'Office Boy backup',extensions:['json']}]
+  });
+  if (!selected?.length) return;
+  const raw = fs.readFileSync(selected[0], 'utf8');
+  const source = decode(raw,true);
+  const action = source.scope === 'companies' ? 'Replace the included companies' : 'Replace the entire local workspace';
+  const choice = dialog.showMessageBoxSync({
+    type:'warning', title:'Office Boy recovery', buttons:['Cancel','Restore'], defaultId:0, cancelId:0,
+    message: action + ' from ' + path.basename(selected[0]) + '?',
+    detail: [source.format ? 'Verified snapshot from ' + source.createdAt : 'Legacy file without a checksum. Use only a trusted copy.',
+      'Companies: ' + source.data.companies.length,
+      'A valid current workspace will be backed up first. Cloud data and pending sync operations are unchanged.',
+      'Restart offline to inspect recovered records before reconnecting.'].join('\n')
+  });
+  if (choice !== 1) return;
+  workspace.restore(raw);
+  dialog.showMessageBoxSync({type:'info',message:'Local restore completed. Restart Office Boy offline to review your data.'});
+}
 
-ipcMain.handle('load-app-data', async () => {
+ipcMain.handle('load-app-data', () => {
+  try { return {success:true,...workspace.load()}; }
+  catch (error) { return {success:false,error:error.message}; }
+});
+
+ipcMain.handle('save-app-data', (event,data) => {
+  if (event.sender !== mainWindow?.webContents) return {success:false,error:'Only the main window can save the workspace.'};
   try {
-    const dataPath = getStoragePath();
-    if (fs.existsSync(dataPath)) {
-      const raw = fs.readFileSync(dataPath, 'utf-8');
-      return { success: true, data: JSON.parse(raw) };
-    }
-    return { success: true, data: null };
-  } catch (err) {
-    return { success: false, error: err.message };
+    workspace.save(data);
+    saveWarning = false;
+    return {success:true};
+  } catch (error) {
+    if (!saveWarning) dialog.showErrorBox('Office Boy could not save the workspace',error.message);
+    saveWarning = true;
+    return {success:false,error:error.message};
   }
 });
 
-ipcMain.handle('save-app-data', async (event, data) => {
-  try {
-    const dataPath = getStoragePath();
-    fs.writeFileSync(dataPath, JSON.stringify(data, null, 2), 'utf-8');
-    performHourlyBackup(data);
-    return { success: true };
-  } catch (err) {
-    return { success: false, error: err.message };
-  }
-});
+ipcMain.handle('backup-checkpoint', (event,reason) =>
+  event.sender === mainWindow?.webContents && ['reset','delete'].includes(reason) && checkpoint(reason));
 
 const getCredentialsPath = () => {
   const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
@@ -2082,6 +2067,29 @@ function createWindow(showInitially = false) {
 }
 
 app.whenReady().then(() => {
+  if (!gotTheLock) return;
+  if (process.argv.includes('--restore-backup')) {
+    try { restoreAtStartup(); }
+    catch (error) { dialog.showErrorBox('Restore failed',error.message); }
+    app.quit();
+    return;
+  }
+  try {
+    const loaded = workspace.load();
+    if (loaded.recovered) dialog.showMessageBoxSync({type:'warning',
+      message:'Recovered local records from ' + loaded.recovered,
+      detail:'Please review the latest entries. Damaged files are retained in ' + workspace.dir});
+    if (loaded.legacy) workspace.backup('upgrade');
+  } catch (error) {
+    dialog.showErrorBox('Workspace unavailable', error.message + '\nStart Office Boy with --restore-backup to select a backup.');
+    app.quit();
+    return;
+  }
+  setInterval(() => {
+    try { workspace.backup(); }
+    catch (error) { console.error('[Scheduled backup]',error); dialog.showErrorBox('Scheduled backup failed',error.message); }
+  }, 3600000).unref();
+
   // Set display media request handler for WebRTC screen sharing in Electron
   session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
     desktopCapturer.getSources({ types: ['screen'] }).then((sources) => {
@@ -2100,7 +2108,7 @@ app.whenReady().then(() => {
 
   Menu.setApplicationMenu(null);
   createTray();
-  setupAutoUpdater();
+  updates.start();
   
   // Register startup settings
   if (app.isPackaged) {
@@ -2123,6 +2131,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  updates.beforeQuit();
   isQuitting = true;
 });
 
@@ -2132,104 +2141,8 @@ app.on('window-all-closed', () => {
 
 // ─── AUTO-UPDATER ─────────────────────────────────────────────────────────────
 
-const sendUpdaterEvent = (channel, data) => {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send(channel, data);
-  }
-};
-
-const setupAutoUpdater = () => {
-  // Only run auto-updater in packaged production builds
-  if (!app.isPackaged) return;
-
-  autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = true;
-
-  // Log updater events for debugging
-  autoUpdater.logger = require('electron').app ? console : null;
-
-  autoUpdater.on('checking-for-update', () => {
-    console.log('[AutoUpdater] Checking for update...');
-    sendUpdaterEvent('updater-checking', null);
-  });
-
-  autoUpdater.on('update-available', (info) => {
-    console.log('[AutoUpdater] Update available:', info.version);
-    sendUpdaterEvent('updater-available', {
-      version: info.version,
-      releaseDate: info.releaseDate,
-      releaseNotes: info.releaseNotes
-    });
-  });
-
-  autoUpdater.on('update-not-available', (info) => {
-    console.log('[AutoUpdater] No update available. Current version is latest:', info.version);
-    sendUpdaterEvent('updater-not-available', { version: info.version });
-  });
-
-  autoUpdater.on('download-progress', (progressObj) => {
-    const logMessage = `[AutoUpdater] Download speed: ${Math.round(progressObj.bytesPerSecond / 1024)} KB/s | ${Math.round(progressObj.percent)}% | (${Math.round(progressObj.transferred / 1024)}/${Math.round(progressObj.total / 1024)} KB)`;
-    console.log(logMessage);
-    sendUpdaterEvent('updater-progress', {
-      percent: progressObj.percent,
-      transferred: progressObj.transferred,
-      total: progressObj.total,
-      bytesPerSecond: progressObj.bytesPerSecond
-    });
-  });
-
-  autoUpdater.on('update-downloaded', (info) => {
-    console.log('[AutoUpdater] Update downloaded:', info.version);
-    sendUpdaterEvent('updater-downloaded', {
-      version: info.version,
-      releaseDate: info.releaseDate,
-      releaseNotes: info.releaseNotes
-    });
-  });
-
-  autoUpdater.on('error', (err) => {
-    console.error('[AutoUpdater] Error:', err ? err.stack || err : 'unknown error');
-    sendUpdaterEvent('updater-error', { message: err ? err.message : 'Unknown updater error' });
-  });
-
-  // Automatically check for updates on startup
-  autoUpdater.checkForUpdatesAndNotify().catch((err) => {
-    console.error('[AutoUpdater] Startup check failed:', err);
-  });
-};
-
-// IPC: manual check for updates
-ipcMain.handle('check-for-updates', async () => {
-  if (!app.isPackaged) {
-    return { isDev: true, message: 'Auto-updater is disabled in development mode.' };
-  }
-  try {
-    const result = await autoUpdater.checkForUpdates();
-    return { success: true, updateInfo: result?.updateInfo || null };
-  } catch (err) {
-    return { success: false, error: err.message };
-  }
-});
-
-// IPC: manual download of available update
-ipcMain.handle('download-update', async () => {
-  if (!app.isPackaged) return { error: 'Not packaged' };
-  try {
-    const result = await autoUpdater.downloadUpdate();
-    return { success: true, result };
-  } catch (err) {
-    return { success: false, error: err.message };
-  }
-});
-
-// IPC: install downloaded update and restart
-ipcMain.handle('install-update', () => {
-  if (!app.isPackaged) return;
-  isQuitting = true;
-  autoUpdater.quitAndInstall(false, true);
-});
-
-// IPC: get current app version
-ipcMain.handle('get-app-version', () => {
-  return app.getVersion();
+const updates = require('./updateService.cjs')({
+  app, ipcMain, autoUpdater, checkpoint,
+  getWindow: () => mainWindow,
+  onQuit: () => { isQuitting = true; }
 });

@@ -6,7 +6,6 @@ import {
 import { cn } from '../../lib/utils';
 import { adminService } from '../../services/licensing/adminService';
 import { PaymentRequest, UserSubscriptionInfo, SuperAdminStats } from '../../services/licensing/types';
-import { paymentService } from '../../services/licensing/paymentService';
 
 interface SuperAdminPortalProps {
   adminEmail: string;
@@ -31,25 +30,34 @@ export default function SuperAdminPortal({ adminEmail, onClose }: SuperAdminPort
   const [actionProcessing, setActionProcessing] = useState(false);
 
   // Load portal data
+  // Blob URLs allow the existing View Screenshot link to open an embedded receipt.
+  const receiptUrls = React.useRef(new Set<string>());
+  useEffect(() => () => {
+    receiptUrls.current.forEach(url => URL.revokeObjectURL(url));
+    receiptUrls.current.clear();
+  }, []);
   const loadData = async () => {
     setLoading(true);
     setError('');
     try {
       const usersList = await adminService.getUsersList();
-      const paymentsList = await paymentService.getLocalRequests(); // load local backup as well
-      const firestorePayments = await adminService.getPaymentRequests();
-      
-      // Merge unique payments by ID
-      const allPaymentsMap = new Map<string, PaymentRequest>();
-      paymentsList.forEach(p => allPaymentsMap.set(p.id, p));
-      firestorePayments.forEach(p => allPaymentsMap.set(p.id, p));
-      const combinedPayments = Array.from(allPaymentsMap.values());
-
+      const combinedPayments = await adminService.getPaymentRequests();
       setUsers(usersList);
-      setPayments(combinedPayments);
+      receiptUrls.current.forEach(url => URL.revokeObjectURL(url));
+      receiptUrls.current.clear();
+      setPayments(combinedPayments.map(request => {
+        const value = request.screenshotUrl;
+        if (!value?.startsWith('data:image/jpeg;base64,')) return request;
+        try {
+          const bytes = Uint8Array.from(atob(value.split(',')[1]),char => char.charCodeAt(0));
+          const url = URL.createObjectURL(new Blob([bytes],{type:'image/jpeg'}));
+          receiptUrls.current.add(url);
+          return {...request,screenshotUrl:url};
+        } catch { return {...request,screenshotUrl:undefined}; }
+      }));
 
       // Compute Stats
-      const computedStats = await adminService.getDashboardStats();
+      const computedStats = await adminService.getDashboardStats(usersList,combinedPayments);
       setStats(computedStats);
     } catch (e: any) {
       setError(e.message || 'Failed to load administrative database records.');
@@ -66,7 +74,7 @@ export default function SuperAdminPortal({ adminEmail, onClose }: SuperAdminPort
     setActionProcessing(true);
     try {
       await adminService.approvePayment(requestId, adminEmail);
-      alert('Payment request approved. License key generated and user notified via email!');
+      alert('Payment approved. Licence issued.');
       await loadData();
     } catch (e: any) {
       alert(e.message || 'Failed to approve payment.');
@@ -87,7 +95,7 @@ export default function SuperAdminPortal({ adminEmail, onClose }: SuperAdminPort
     setActionProcessing(true);
     try {
       await adminService.rejectPayment(rejectReasonId, rejectionReasonText.trim(), adminEmail);
-      alert('Payment request declined. Rejection notification email dispatched.');
+      alert('Payment request declined.');
       setRejectReasonId(null);
       await loadData();
     } catch (e: any) {

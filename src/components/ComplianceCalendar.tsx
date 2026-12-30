@@ -1,3 +1,4 @@
+import { officeDay,addDays,lateDays } from '../lib/business';
 import React, { useState, useMemo } from 'react';
 import { 
   Calendar as CalendarIcon, Clock, AlertTriangle, Calculator, FileText, 
@@ -230,22 +231,23 @@ export default function ComplianceCalendar({
   activeCompanyId,
   companyName = 'RMK SRS & ASSOCIATES'
 }: ComplianceCalendarProps) {
-  const today = new Date();
-  const [currentYear, setCurrentYear] = useState<number>(today.getFullYear());
-  const [currentMonth, setCurrentMonth] = useState<number>(today.getMonth() + 1); // 1-12
+  const today = officeDay();
+  const [currentYear, setCurrentYear] = useState<number>(Number(today.slice(0,4)));
+  const [currentMonth, setCurrentMonth] = useState<number>(Number(today.slice(5,7))); // 1-12
   const [selectedCategory, setSelectedCategory] = useState<ComplianceCategory | 'All'>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTab, setActiveTab] = useState<'calendar' | 'deadlines' | 'calculator'>('calendar');
 
   // Custom User/Firm Deadlines
-  const [customEvents, setCustomEvents] = useState<ComplianceEvent[]>(() => {
+  const [calendarVersion, setCalendarVersion] = useState(0);
+  const customEvents = useMemo<ComplianceEvent[]>(() => {
     try {
       const saved = localStorage.getItem(`rmk_custom_compliance_${activeCompanyId || 'default'}`);
       return saved ? JSON.parse(saved) : [];
     } catch {
       return [];
     }
-  });
+  }, [calendarVersion,activeCompanyId]);
 
   const [showAddModal, setShowAddModal] = useState(false);
   const [newTitle, setNewTitle] = useState('');
@@ -257,7 +259,7 @@ export default function ComplianceCalendar({
   // Penalty Calculator States
   const [calcType, setCalcType] = useState<'GST' | 'INCOME_TAX' | 'TDS' | 'MCA'>('GST');
   const [calcDueDate, setCalcDueDate] = useState(`${currentYear}-${currentMonth.toString().padStart(2, '0')}-20`);
-  const [calcFilingDate, setCalcFilingDate] = useState(new Date().toISOString().split('T')[0]);
+  const [calcFilingDate, setCalcFilingDate] = useState(today);
   const [calcTaxLiability, setCalcTaxLiability] = useState<number>(25000);
   const [calcIsNil, setCalcIsNil] = useState(false);
   const [calcAnnualIncome, setCalcAnnualIncome] = useState<number>(750000);
@@ -294,7 +296,7 @@ export default function ComplianceCalendar({
       const parts = e.dueDate.split('-');
       return parseInt(parts[0]) === currentYear && parseInt(parts[1]) === currentMonth;
     });
-    return [...statutory, ...customForMonth];
+    return [...statutory, ...customForMonth].sort((a,b)=>a.dueDate.localeCompare(b.dueDate));
   }, [currentYear, currentMonth, customEvents]);
 
   // Filtered Events
@@ -312,7 +314,7 @@ export default function ComplianceCalendar({
   // Add Custom Event Handler
   const handleAddCustomEvent = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTitle.trim() || !newDueDate) return;
+    if (!newTitle.trim() || !addDays(newDueDate,0)) return;
 
     const newEv: ComplianceEvent = {
       id: `custom-event-${Date.now()}`,
@@ -326,8 +328,9 @@ export default function ComplianceCalendar({
     };
 
     const updated = [...customEvents, newEv];
-    setCustomEvents(updated);
+    setCalendarVersion(v=>v+1);
     localStorage.setItem(`rmk_custom_compliance_${activeCompanyId || 'default'}`, JSON.stringify(updated));
+    window.dispatchEvent(new Event('office-boy-deadlines'));
 
     setNewTitle('');
     setNewDueDate('');
@@ -337,12 +340,9 @@ export default function ComplianceCalendar({
 
   // Penalty Calculation Engine
   const penaltyResult: PenaltyCalculationResult = useMemo(() => {
-    const due = new Date(calcDueDate);
-    const filing = new Date(calcFilingDate);
-    
-    // Days delay
-    const diffTime = filing.getTime() - due.getTime();
-    const delayDays = Math.max(0, Math.ceil(diffTime / (1000 * 60 * 60 * 24)));
+    const delayDays = lateDays(calcDueDate,calcFilingDate);
+    if (delayDays === null) return {lateFee:0,interest:0,totalPenalty:0,
+      breakdown:['Enter valid due and filing dates.'],applicableSections:[]};
 
     let lateFee = 0;
     let interest = 0;
@@ -414,12 +414,13 @@ export default function ComplianceCalendar({
 
   // Copy Notice for Client
   const handleCopyNotice = () => {
+    if (lateDays(calcDueDate,calcFilingDate) === null) return;
     const noticeText = `STATUTORY LATE FILING & PENALTY ESTIMATE
 Prepared by: ${companyName}
 Act / Filing: ${calcType}
 Statutory Due Date: ${calcDueDate}
 Filing Date: ${calcFilingDate}
-Delay Duration: ${Math.max(0, Math.ceil((new Date(calcFilingDate).getTime() - new Date(calcDueDate).getTime()) / (1000 * 60 * 60 * 24)))} Days
+Delay Duration: ${lateDays(calcDueDate,calcFilingDate) ?? '—'} Days
 
 ESTIMATED COMPUTATION:
 • Late Filing Fee: ₹${penaltyResult.lateFee.toLocaleString('en-IN')}
@@ -586,8 +587,8 @@ Note: This is an automated preliminary estimate as per Indian Taxation Laws. Exa
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
             {filteredEvents.map(event => {
               const [y, m, d] = event.dueDate.split('-');
-              const isPast = new Date(event.dueDate) < new Date(new Date().setHours(0, 0, 0, 0));
-              const isDueToday = event.dueDate === today.toISOString().split('T')[0];
+              const isPast = event.dueDate < today;
+              const isDueToday = event.dueDate === today;
 
               // Cross check against tasks
               const relevantTasks = tasks.filter(t => {
@@ -895,7 +896,7 @@ Note: This is an automated preliminary estimate as per Indian Taxation Laws. Exa
                   ESTIMATED PENALTY & INTEREST
                 </span>
                 <span className="px-2 py-0.5 bg-white/10 text-white rounded text-[10px] font-mono">
-                  {Math.max(0, Math.ceil((new Date(calcFilingDate).getTime() - new Date(calcDueDate).getTime()) / (1000 * 60 * 60 * 24)))} Days Late
+                  {lateDays(calcDueDate,calcFilingDate) ?? '—'} Days Late
                 </span>
               </div>
 
