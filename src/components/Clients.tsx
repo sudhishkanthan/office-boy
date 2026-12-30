@@ -12,14 +12,26 @@ interface ClientsProps {
   tasks: Task[];
   documents: AppDocument[];
   staffList: Staff[];
+  searchId?: string;
+  onSearchHandled?: (value: null) => void;
   filterQuery?: string;
   currentUser?: User | null;
 }
 
-export default function Clients({ clients, setClients, userRole, tasks, documents, staffList, filterQuery, currentUser }: ClientsProps) {
+export default function Clients({ clients, setClients, userRole, tasks, documents, staffList, searchId, onSearchHandled, filterQuery, currentUser }: ClientsProps) {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [searchTerm, setSearchTerm] = useState(filterQuery || '');
   const [selectedClient, setSelectedClient] = useState<Client | null>(null);
+  useEffect(() => {
+    if (!searchId) return;
+    const match = clients.find(record => record.id === searchId);
+    if (match) {
+      setActiveModalTab('tasks');
+      setSelectedClient(match);
+    }
+    onSearchHandled?.(null);
+  }, [searchId, clients, onSearchHandled]);
+
   const [activeModalTab, setActiveModalTab] = useState<'tasks' | 'documents'>('tasks');
   
   const [showAddModal, setShowAddModal] = useState(false);

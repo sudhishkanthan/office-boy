@@ -50,6 +50,7 @@ import { DEFAULT_STAFF_PERMISSIONS, ensurePermissions } from './services/permiss
 import { changes, stableRows } from './services/syncService';
 import { getQueue, prepareSnapshot, requireSynced, syncRevision, saveD1Config } from './lib/cloudflareD1';
 import { generateDummyTestingData, DEMO_COMPANIES } from './mockData';
+import { headerResults, searchScope, type SearchTarget } from './lib/recordSearch';
 import { CommandPalette } from './components/ui/CommandPalette';
 import FirebaseConfigModal from './components/ui/FirebaseConfigModal';
 import PinUnlockScreen from './components/ui/PinUnlockScreen';
@@ -249,6 +250,9 @@ export default function App() {
     localStorage.setItem('app-layout-mode', mode);
   };
   const [isCompanyDropdownOpen, setIsCompanyDropdownOpen] = useState(false);
+  const [searchTarget, setSearchTarget] = useState<SearchTarget | null>(null);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   const [globalSearchQuery, setGlobalSearchQuery] = useState('');
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [user, setUser] = useState<User | null>(null);
@@ -358,6 +362,7 @@ export default function App() {
 
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.isComposing || !user || document.querySelector('[role="alertdialog"]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setIsCommandPaletteOpen(prev => !prev);
@@ -365,7 +370,15 @@ export default function App() {
     };
     window.addEventListener('keydown', handleGlobalKeyDown);
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, []);
+  }, [user]);
+
+  useEffect(() => {
+    setSearchTarget(null);
+    setBillingFilterQuery('');
+    setGlobalSearchQuery('');
+    setIsSearchOpen(false);
+    setIsCommandPaletteOpen(false);
+  }, [scopeId, user?.id]);
 
   // PIN lock and custom login tab states
   const [pinUser, setPinUser] = useState<User | null>(() => {
@@ -3447,6 +3460,8 @@ export default function App() {
         />;
       case 'clients':
         return <Clients
+          searchId={searchTarget?.company === scopeId && searchTarget.tab === 'clients' ? searchTarget.id : undefined}
+          onSearchHandled={setSearchTarget}
           clients={clients}
           setClients={setClients}
           userRole={user.role}
@@ -3601,48 +3616,24 @@ export default function App() {
 
   const activeCompany = allowed ? selectedCompany : undefined;
 
-  const searchResults = (() => {
-    if (!globalSearchQuery.trim()) return null;
-    const q = globalSearchQuery.toLowerCase();
-
-    const showClients = !user || user.role === 'Admin' || user.permissions?.clients;
-    const showBilling = !user || user.role === 'Admin' || user.permissions?.billing;
-
-    const visibleTasks = !user || user.role === 'Admin'
-      ? tasks
-      : tasks.filter(t =>
-        t.assignedStaffId === user.id ||
-        t.assignedStaffIds?.includes(user.id) ||
-        t.verificationCheckerId === user.id ||
-        t.tickets?.some(ticket => ticket.assignedTo === user.id)
-      );
-
-    const matchedClients = showClients
-      ? clients.filter(c =>
-        c.name.toLowerCase().includes(q) ||
-        (c.gstNumber && c.gstNumber.toLowerCase().includes(q))
-      ).slice(0, 3)
-      : [];
-
-    const matchedTasks = visibleTasks.filter(t =>
-      t.title.toLowerCase().includes(q) ||
-      t.type.toLowerCase().includes(q)
-    ).slice(0, 3);
-
-    const matchedInvoices = showBilling
-      ? invoices.filter(i =>
-        i.invoiceNumber.toLowerCase().includes(q) ||
-        i.amount.toString().includes(q)
-      ).slice(0, 3)
-      : [];
-
-    return {
-      clients: matchedClients,
-      tasks: matchedTasks,
-      invoices: matchedInvoices,
-      hasResults: matchedClients.length > 0 || matchedTasks.length > 0 || matchedInvoices.length > 0
-    };
-  })();
+  const searchable = searchScope(allowed && (isCommandPaletteOpen || globalSearchQuery.trim()) ? user : null,
+    clients, tasks, invoices, staffList);
+  const searchResults = headerResults(searchable, globalSearchQuery);
+  const openResult = (tab: SearchTarget['tab'], id: string) => {
+    if (!searchable.canVisit(tab)) return;
+    handleSelectTab(tab);
+    if (tab === 'billing') {
+      const invoice = searchable.invoices.find(row => row.id === id);
+      if (invoice) setBillingFilterQuery(invoice.invoiceNumber);
+    } else {
+      setSearchTarget({tab, id, company: scopeId});
+    }
+  };
+  const closeSearch = () => {
+    setGlobalSearchQuery('');
+    setIsSearchOpen(false);
+    requestAnimationFrame(() => searchButton.current?.focus());
+  };
 
   const renderPoppedOutContent = () => {
     const hash = window.location.hash;
@@ -4205,15 +4196,22 @@ export default function App() {
                 <input
                   type="text"
                   autoFocus
+                  ref={searchInput}
+                  aria-label="Search clients, tasks and invoices"
+                  onKeyDown={event => {
+                    if (event.key === 'Escape' && !event.nativeEvent.isComposing) closeSearch();
+                  }}
                   placeholder="Search..."
                   value={globalSearchQuery}
                   onChange={(e) => setGlobalSearchQuery(e.target.value)}
-                  onBlur={() => { if (!globalSearchQuery) setIsSearchOpen(false); }}
+                  onBlur={() => { if (!globalSearchQuery.trim()) setIsSearchOpen(false); }}
                   className="bg-transparent text-white text-xs outline-none w-36 placeholder:text-white/40 font-semibold"
                 />
                 {globalSearchQuery && (
                   <button
-                    onClick={() => setGlobalSearchQuery('')}
+                    type="button"
+                    aria-label="Clear search"
+                    onClick={() => { setGlobalSearchQuery(''); searchInput.current?.focus(); }}
                     className="p-0.5 hover:bg-white/10 rounded-md text-white/60 hover:text-white transition-all ml-1"
                   >
                     <X className="w-3 h-3" />
@@ -4239,7 +4237,7 @@ export default function App() {
                                 <button
                                   key={c.id}
                                   onClick={() => {
-                                    handleSelectTab('clients');
+                                    openResult('clients', c.id);
                                     setGlobalSearchQuery('');
                                     setIsSearchOpen(false);
                                   }}
@@ -4282,7 +4280,7 @@ export default function App() {
                                 <button
                                   key={i.id}
                                   onClick={() => {
-                                    handleSelectTab('billing');
+                                    openResult('billing', i.id);
                                     setGlobalSearchQuery('');
                                     setIsSearchOpen(false);
                                   }}
@@ -4302,6 +4300,7 @@ export default function App() {
               </div>
             ) : (
               <button
+                ref={searchButton}
                 onClick={() => setIsSearchOpen(true)}
                 className="p-2 text-[#ffd133] hover:bg-white/10 rounded-full transition-all relative active:scale-95"
                 title="Search"
@@ -5511,16 +5510,18 @@ export default function App() {
       <CommandPalette
         isOpen={isCommandPaletteOpen}
         onClose={() => setIsCommandPaletteOpen(false)}
-        clients={clients}
-        tasks={tasks}
-        invoices={invoices}
-        staffList={staffList}
+        clients={searchable.clients}
+        tasks={searchable.tasks}
+        invoices={searchable.invoices}
+        staffList={searchable.staff}
+        canVisit={searchable.canVisit}
         onSelectTab={(tab) => handleSelectTab(tab as any)}
         onSelectTask={(taskId) => {
           setActiveTab('tasks');
           setSelectedTaskId(taskId);
         }}
-        onSelectClient={() => handleSelectTab('clients')}
+        onSelectClient={id => openResult('clients', id)}
+        onSelectInvoice={id => openResult('billing', id)}
       />
 
       {/* Floating Mascot AI Chatbot Mayoori */}

@@ -24,6 +24,15 @@ export default function ConfirmDialog({
   cancelLabel = 'Cancel',
   variant = 'danger'
 }: ConfirmDialogProps) {
+  const titleId = React.useId();
+  const messageId = React.useId();
+  const cancelRef = React.useRef<HTMLButtonElement>(null);
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const previous = document.activeElement as HTMLElement | null;
+    cancelRef.current?.focus();
+    return () => { if (previous?.isConnected) previous.focus(); };
+  }, [isOpen]);
   if (!isOpen) return null;
 
   const variants = {
@@ -63,6 +72,24 @@ export default function ConfirmDialog({
            className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
         />
         <motion.div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby={titleId}
+          aria-describedby={messageId}
+          onKeyDown={event => {
+            if (event.key === 'Escape') {
+              event.stopPropagation();
+              event.preventDefault();
+              onClose();
+            } else if (event.key === 'Tab') {
+              const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)');
+              const first = buttons[0], last = buttons[buttons.length - 1];
+              if (event.shiftKey ? event.target === first : event.target === last) {
+                event.preventDefault();
+                (event.shiftKey ? last : first)?.focus();
+              }
+            }
+          }}
           initial={{ scale: 0.9, opacity: 0 }}
           animate={{ scale: 1, opacity: 1 }}
           exit={{ scale: 0.9, opacity: 0 }}
@@ -73,13 +100,13 @@ export default function ConfirmDialog({
               <AlertCircle className={cn("w-8 h-8", v.icon)} />
             </div>
             
-            <h3 className="text-xl font-bold text-slate-900 font-display tracking-tight">{title}</h3>
-            <p className="text-sm text-slate-500 leading-relaxed font-medium">
+            <h3 id={titleId} className="text-xl font-bold text-slate-900 font-display tracking-tight">{title}</h3>
+            <p id={messageId} className="text-sm text-slate-500 leading-relaxed font-medium">
               {message}
             </p>
 
             <div className="flex flex-col gap-2 pt-4">
-              <button
+              <button type="button"
                 onClick={() => {
                   onConfirm();
                   onClose();
@@ -88,7 +115,7 @@ export default function ConfirmDialog({
               >
                 {confirmLabel}
               </button>
-              <button
+              <button type="button" ref={cancelRef}
                 onClick={onClose}
                 className="w-full py-3 bg-slate-100 text-slate-600 rounded-2xl font-bold text-xs uppercase tracking-widest hover:bg-slate-200 transition-all"
               >
@@ -96,7 +123,7 @@ export default function ConfirmDialog({
               </button>
             </div>
           </div>
-          <button 
+          <button type="button" aria-label="Close"
             onClick={onClose}
             className="absolute top-4 right-4 p-2 text-slate-300 hover:text-slate-900 transition-colors"
           >
