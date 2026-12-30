@@ -256,7 +256,8 @@ const executeSaveOnD1 = async (collection: string, docId: string, data: any, com
       company_id = excluded.company_id,
       data = excluded.data,
       updated_at = excluded.updated_at
-    WHERE updated_at IS NULL OR updated_at <= excluded.updated_at
+    WHERE office_boy_data.company_id IS excluded.company_id
+      AND (updated_at IS NULL OR updated_at <= excluded.updated_at)
     RETURNING id
   `;
 
@@ -264,10 +265,11 @@ const executeSaveOnD1 = async (collection: string, docId: string, data: any, com
   if (!rows.some(row => row.id === docId)) throw new Error('Version conflict');
 };
 
-const executeDeleteOnD1 = async (collection: string, docId: string, timestamp: number) => {
+const executeDeleteOnD1 = async (collection: string, docId: string, timestamp: number, companyId?: string | null) => {
   const rows = await executeD1Query(
-    'DELETE FROM office_boy_data WHERE collection = ? AND id = ? AND (updated_at IS NULL OR updated_at <= ?) RETURNING id',
-    [collection, docId, new Date(timestamp).toISOString()]);
+    `DELETE FROM office_boy_data WHERE collection = ? AND id = ? AND (updated_at IS NULL OR updated_at <= ?)
+      ${companyId ? 'AND company_id = ?' : ''} RETURNING id`,
+    [collection, docId, new Date(timestamp).toISOString(), ...(companyId ? [companyId] : [])]);
   if (!rows.length && await fetchDoc(collection, docId)) throw new Error('Version conflict');
 };
 
@@ -290,7 +292,7 @@ const drain = async () => {
         if (op.type === 'upsert') {
           await executeSaveOnD1(op.collection, op.docId, op.data, op.companyId, op.timestamp);
         } else {
-          await executeDeleteOnD1(op.collection, op.docId, op.timestamp);
+          await executeDeleteOnD1(op.collection, op.docId, op.timestamp, op.companyId);
         }
       } catch (error) {
         const message = String(error);
@@ -332,7 +334,8 @@ export const flushSyncQueue = (force = true): Promise<void> => {
 
 const addToQueue = (op: SyncOperation) => locked(queueKey, () => {
   const queue = getQueue();
-  const index = queue.findIndex(item => item.collection === op.collection && item.docId === op.docId);
+  const index = queue.findIndex(item => item.collection === op.collection && item.docId === op.docId &&
+    (item.companyId ?? null) === (op.companyId ?? null));
   if (index < 0) queue.push(op);
   else {
     op.companyId ??= queue[index].companyId;
@@ -375,13 +378,13 @@ export const deleteDoc = async (collection: string, docId: string, companyId?: s
   triggerFlush();
 };
 
-export const fetchDoc = async (collection: string, docId: string) => {
+export const fetchDoc = async (collection: string, docId: string, companyId?: string | null) => {
   if (!isD1Initialized()) {
     return null;
   }
 
-  const sql = `SELECT data FROM office_boy_data WHERE collection = ? AND id = ? LIMIT 1`;
-  const rows = await executeD1Query(sql, [collection, docId]);
+  const sql = `SELECT data FROM office_boy_data WHERE collection = ? AND id = ? ${companyId ? "AND company_id = ?" : ""} LIMIT 1`;
+  const rows = await executeD1Query(sql, [collection, docId, ...(companyId ? [companyId] : [])]);
   if (!rows || rows.length === 0) return null;
 
   const rawData = rows[0].data;
@@ -411,13 +414,14 @@ export const mergeAndSaveDoc = async (collection: string, docId: string, partial
   let current: any = {};
   if (isD1Initialized() && isAppOnline()) {
     try {
-      current = await fetchDoc(collection, docId) || {};
+      current = await fetchDoc(collection, docId, companyId) || {};
     } catch (e) {
       console.warn("Failed to fetch doc during merge save:", e);
     }
   }
 
-  const pending = getQueue().find(op => op.collection === collection && op.docId === docId);
+  const pending = getQueue().find(op => op.collection === collection && op.docId === docId &&
+    (!companyId || op.companyId === companyId));
   const merged = { ...current, ...pending?.data, ...partialData };
   await saveDoc(collection, docId, merged, companyId);
 };
@@ -464,9 +468,10 @@ export function prepareSnapshot(company: string, collection: string, remote: any
   }
   const known = new Set(rows.keys());
   const pending = getQueue().filter(op => op.collection === collection &&
-    (!op.companyId || op.companyId === company));
+    (op.companyId === company || (!op.companyId && (seen.has(op.docId) || rows.has(op.docId)))));
   const deleted = new Set<string>();
   for (const op of pending) {
+    if (op.data?.companyId && op.data.companyId !== company) continue;
     if (op.type === 'delete') {
       deleted.add(op.docId);
       rows.delete(op.docId);
@@ -487,7 +492,7 @@ export async function requireSynced() {
 }
 
 export async function resolvePending(op: SyncOperation, choice: 'local' | 'cloud' | 'merge') {
-  const remote = choice === 'merge' ? await fetchDoc(op.collection, op.docId) : null;
+  const remote = choice === 'merge' ? await fetchDoc(op.collection, op.docId, op.companyId) : null;
   await locked(queueKey, () => {
     const queue = getQueue();
     const index = queue.findIndex(item => item.id === op.id);

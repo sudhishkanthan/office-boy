@@ -1,3 +1,4 @@
+import { createCompanyReader, collections, mayOpen, scoped, replaceScoped } from './lib/companySync';
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
@@ -359,7 +360,10 @@ export default function App() {
   const [realtimeStatus, setRealtimeStatus] = useState<'connected' | 'disconnected' | 'connecting' | 'error'>('connecting');
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('online');
   const [syncQueueSize, setSyncQueueSize] = useState(0);
-  const [companies, setCompaniesState] = useState<Company[]>([]);
+  const [allCompanies, setCompaniesState] = useState<Company[]>([]);
+  const companies = React.useMemo(() => user
+    ? allCompanies.filter(company => mayOpen(user, company))
+    : allCompanies, [allCompanies, user]);
 
   // Notification and Calendar UI state
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
@@ -370,11 +374,21 @@ export default function App() {
   const [autoOpenDocTaskId, setAutoOpenDocTaskId] = useState<string | null>(null);
   const [autoOpenDocClientId, setAutoOpenDocClientId] = useState<string | null>(null);
   const [activeCompanyId, setActiveCompanyId] = useState<string>('');
-  const [staffList, setStaffListState] = useState<Staff[]>([]);
-  const [attendance, setAttendanceState] = useState<Attendance[]>([]);
-  const [reports, setReportsState] = useState<DailyReport[]>([]);
-  const [timesheets, setTimesheetsState] = useState<TimesheetEntry[]>([]);
-  const [payroll, setPayrollState] = useState<PayrollRecord[]>([]);
+  const [allStaffList, setStaffListState] = useState<Staff[]>([]);
+  const [allAttendance, setAttendanceState] = useState<Attendance[]>([]);
+  const [allReports, setReportsState] = useState<DailyReport[]>([]);
+  const [allTimesheets, setTimesheetsState] = useState<TimesheetEntry[]>([]);
+  const [allPayroll, setPayrollState] = useState<PayrollRecord[]>([]);
+  const selectedCompany = companies.find(c => c.id === activeCompanyId) ||
+    DEMO_COMPANIES.find(c => c.id === activeCompanyId && user?.companyId === c.id);
+  const allowed = mayOpen(user, selectedCompany);
+  const scopeId = allowed ? activeCompanyId : '';
+  const readCompany = React.useMemo(() => createCompanyReader(), [user?.id]);
+  const staffList = React.useMemo(() => !user ? allStaffList : scoped(allStaffList, scopeId), [allStaffList, scopeId, user]);
+  const attendance = React.useMemo(() => scoped(allAttendance, scopeId), [allAttendance, scopeId, user]);
+  const reports = React.useMemo(() => scoped(allReports, scopeId), [allReports, scopeId, user]);
+  const timesheets = React.useMemo(() => scoped(allTimesheets, scopeId), [allTimesheets, scopeId, user]);
+  const payroll = React.useMemo(() => scoped(allPayroll, scopeId), [allPayroll, scopeId, user]);
   const [firebaseConfigOpen, setFirebaseConfigOpen] = useState(false);
 
   // Profile settings dropdown & modal states
@@ -433,7 +447,7 @@ export default function App() {
   }>>({});
 
   // Dynamic getters for current active company's data
-  const activeData = companyData[activeCompanyId] || {
+  const activeData = (allowed && companyData[activeCompanyId]) || {
     clients: [],
     tasks: [],
     invoices: [],
@@ -455,7 +469,7 @@ export default function App() {
     nextList: T[],
     companyId: string
   ) => {
-    if (!isSupabaseInitialized() || !companyId || !dbLoaded || companyId.includes('demo') || companyId.includes('guest')) return;
+    if (!allowed || companyId !== scopeId || !isSupabaseInitialized() || !companyId || !dbLoaded || companyId.includes('demo') || companyId.includes('guest')) return;
 
     // Find new/updated items
     for (const item of nextList) {
@@ -505,6 +519,7 @@ export default function App() {
 
   // Custom setters to write updates to Firestore in real-time
   const setClients = (update: React.SetStateAction<Client[]>) => {
+    if (!allowed) return;
     const targetCompId = activeCompanyId || user?.companyId || '';
     const current = (companyDataRef.current[targetCompId] || { clients: [] }).clients || [];
     const nextClients = typeof update === 'function' ? (update as Function)(current) : update;
@@ -536,6 +551,7 @@ export default function App() {
   };
 
   const setTasks = (update: React.SetStateAction<Task[]>) => {
+    if (!allowed) return;
     const targetCompId = activeCompanyId || user?.companyId || '';
     const current = (companyDataRef.current[targetCompId] || { tasks: [] }).tasks || [];
     const nextTasks = typeof update === 'function' ? (update as Function)(current) : update;
@@ -571,6 +587,7 @@ export default function App() {
   };
 
   const setInvoices = (update: React.SetStateAction<Invoice[]>) => {
+    if (!allowed) return;
     const targetCompId = activeCompanyId || user?.companyId || '';
     const current = (companyDataRef.current[targetCompId] || { invoices: [] }).invoices || [];
     const nextInvoices = typeof update === 'function' ? (update as Function)(current) : update;
@@ -584,6 +601,7 @@ export default function App() {
   };
 
   const setTransactions = (update: React.SetStateAction<Transaction[]>) => {
+    if (!allowed) return;
     const targetCompId = activeCompanyId || user?.companyId || '';
     const current = (companyDataRef.current[targetCompId] || { transactions: [] }).transactions || [];
     const nextTransactions = typeof update === 'function' ? (update as Function)(current) : update;
@@ -597,6 +615,7 @@ export default function App() {
   };
 
   const setDocuments = (update: React.SetStateAction<AppDocument[]>) => {
+    if (!allowed) return;
     const targetCompId = activeCompanyId || user?.companyId || companiesRef.current[0]?.id || 'my-company';
     const current = (companyDataRef.current[targetCompId] || { documents: [] }).documents || [];
     const nextDocuments = typeof update === 'function' ? (update as Function)(current) : update;
@@ -610,6 +629,7 @@ export default function App() {
   };
 
   const setWorkflows = (update: React.SetStateAction<Workflow[]>) => {
+    if (!allowed) return;
     const targetCompId = activeCompanyId || user?.companyId || '';
     const current = (companyDataRef.current[targetCompId] || { workflows: [] }).workflows || [];
     const nextWorkflows = typeof update === 'function' ? (update as Function)(current) : update;
@@ -625,7 +645,8 @@ export default function App() {
   const setCompanies = (update: React.SetStateAction<Company[]>) => {
     const current = companiesRef.current;
     const nextCompanies = typeof update === 'function' ? (update as Function)(current) : update;
-    setCompaniesState(nextCompanies);
+    setCompaniesState(prev => [...prev.filter(c => !current.some(item => item.id === c.id) &&
+      !nextCompanies.some((item: Company) => item.id === c.id)), ...nextCompanies]);
 
     if (isSupabaseInitialized() && dbLoaded) {
       (async () => {
@@ -653,9 +674,10 @@ export default function App() {
   };
 
   const setStaffList = (update: React.SetStateAction<Staff[]>) => {
+    if (user && !allowed) return;
     const current = staffListRef.current;
     const nextList = typeof update === 'function' ? (update as Function)(current) : update;
-    setStaffListState(nextList);
+    setStaffListState(prev => !user ? nextList : replaceScoped(prev, scopeId, nextList));
 
     if (isSupabaseInitialized() && dbLoaded) {
       (async () => {
@@ -676,7 +698,7 @@ export default function App() {
         for (const item of current) {
           if (!nextList.some(n => n.id === item.id)) {
             try {
-              await deleteDoc("staff", item.id);
+              await deleteDoc("staff", item.id, item.companyId || activeCompanyId);
             } catch (e) {
               console.error("Error deleting staff document from Supabase:", e);
             }
@@ -689,14 +711,14 @@ export default function App() {
   const setAttendance = (update: React.SetStateAction<Attendance[]>) => {
     const current = attendanceRef.current;
     const nextList = typeof update === 'function' ? (update as Function)(current) : update;
-    setAttendanceState(nextList);
+    setAttendanceState(prev => replaceScoped(prev, scopeId, nextList));
     syncToFirestore('attendance', current, nextList, activeCompanyId || user?.companyId || '');
   };
 
   const setPayroll = (update: React.SetStateAction<PayrollRecord[]>) => {
     const current = payrollRef.current;
     const nextList = typeof update === 'function' ? (update as Function)(current) : update;
-    setPayrollState(nextList);
+    setPayrollState(prev => replaceScoped(prev, scopeId, nextList));
     syncToFirestore('payroll', current, nextList, activeCompanyId || user?.companyId || '');
   };
 
@@ -780,14 +802,14 @@ export default function App() {
   const setReports = (update: React.SetStateAction<DailyReport[]>) => {
     const current = reportsRef.current;
     const nextList = typeof update === 'function' ? (update as Function)(current) : update;
-    setReportsState(nextList);
+    setReportsState(prev => replaceScoped(prev, scopeId, nextList));
     syncToFirestore('reports', current, nextList, activeCompanyId || user?.companyId || '');
   };
 
   const setTimesheets = (update: React.SetStateAction<TimesheetEntry[]>) => {
     const current = timesheetsRef.current;
     const nextList = typeof update === 'function' ? (update as Function)(current) : update;
-    setTimesheetsState(nextList);
+    setTimesheetsState(prev => replaceScoped(prev, scopeId, nextList));
     syncToFirestore('timesheets', current, nextList, activeCompanyId || user?.companyId || '');
   };
 
@@ -1163,6 +1185,13 @@ export default function App() {
           setCompanyData({});
         }
 
+        // Bind old untagged records only if the local file has one possible owner.
+        if (loadedData.companies?.length === 1) {
+          for (const field of ['staffList','attendance','reports','timesheets','payroll']) {
+            loadedData[field] = loadedData[field]?.map((row: any) =>
+              row.companyId ? row : { ...row, companyId: loadedData.companies[0].id });
+          }
+        }
         if (loadedData.staffList && loadedData.staffList.length > 0) {
           setStaffListState(ensurePermissions(loadedData.staffList));
         } else {
@@ -1213,9 +1242,11 @@ export default function App() {
             }
           }
           if (dbStaff && dbStaff.length > 0) {
-            setStaffListState(ensurePermissions(dbStaff));
+            const combined = [...dbStaff, ...(loadedData?.staffList || []).filter((local: Staff) =>
+              !dbStaff.some(remote => remote.id === local.id && remote.companyId === local.companyId))];
+            setStaffListState(ensurePermissions(combined));
             if (loadedData) {
-              loadedData.staffList = dbStaff;
+              loadedData.staffList = combined;
             } else {
               loadedData = { ...loadedData, staffList: dbStaff };
             }
@@ -1416,12 +1447,11 @@ export default function App() {
   }, [companies, staffList, usedKeys, user, showEnterPinScreen]);
 
   const refreshId = useRef(0);
-  const refreshCompany = async () => {
+  const refreshCompany = async (force = false) => {
+    if (!allowed) return false;
     const request = ++refreshId.current;
     const revision = syncRevision();
-    const collections = ['clients', 'tasks', 'invoices', 'transactions', 'documents', 'workflows', 'staff', 'attendance', 'reports', 'timesheets', 'payroll'];
-    const results = await Promise.all(collections.map(col => fetchDocs(col, activeCompanyId)));
-
+    const results = await readCompany(activeCompanyId, force);
     // An edit or acknowledgement during the read makes this snapshot stale.
     if (request !== refreshId.current || revision !== syncRevision()) return false;
     const [clients, tasks, invoices, transactions, documents, workflows, staff,
@@ -1435,11 +1465,11 @@ export default function App() {
         workflows: workflows(old?.workflows)
       }};
     });
-    setStaffListState(prev => ensurePermissions(staff(prev)));
-    setAttendanceState(prev => attendance(prev));
-    setReportsState(prev => reports(prev));
-    setTimesheetsState(prev => timesheets(prev));
-    setPayrollState(prev => payroll(prev));
+    setStaffListState(prev => replaceScoped(prev, activeCompanyId, ensurePermissions(staff(scoped(prev, activeCompanyId)))));
+    setAttendanceState(prev => replaceScoped(prev, activeCompanyId, attendance(scoped(prev, activeCompanyId))));
+    setReportsState(prev => replaceScoped(prev, activeCompanyId, reports(scoped(prev, activeCompanyId))));
+    setTimesheetsState(prev => replaceScoped(prev, activeCompanyId, timesheets(scoped(prev, activeCompanyId))));
+    setPayrollState(prev => replaceScoped(prev, activeCompanyId, payroll(scoped(prev, activeCompanyId))));
     return true;
   };
 
@@ -1448,7 +1478,7 @@ export default function App() {
     let running = false;
     let disposed = false;
     const loadCompanyData = async () => {
-      if (running) return;
+      if (running || !allowed) return;
       running = true;
       try {
         if (isSupabaseInitialized()) {
@@ -1475,21 +1505,21 @@ export default function App() {
       refreshId.current++;
       clearInterval(pollTimer);
     };
-  }, [activeCompanyId, user]);
+  }, [activeCompanyId, user, allowed]);
 
   // Automated Hourly Local Disk Backup (Every 60 minutes)
   useEffect(() => {
     const backupToLocalDisk = async () => {
       try {
         const payload = {
-          companies: companies,
+          companies: allCompanies,
           activeCompanyId,
           companyData,
-          staffList,
-          attendance,
-          reports,
-          timesheets,
-          payroll,
+          staffList: allStaffList,
+          attendance: allAttendance,
+          reports: allReports,
+          timesheets: allTimesheets,
+          payroll: allPayroll,
           usedKeys: []
         };
         localStorage.setItem('office-boy-data', JSON.stringify(payload));
@@ -1514,19 +1544,21 @@ export default function App() {
 
     const email = targetEmail.toLowerCase();
 
+    let cancelled = false;
     const loadCompanies = async () => {
       if (!isSupabaseInitialized()) return;
       try {
         const rows = await fetchDocs('companies');
+        if (cancelled) return;
         const compsList = rows as Company[];
 
-        const allowedComps = compsList.filter(c =>
+        const allowedComps = compsList.filter(c => user ? mayOpen(user,c) :
           c.ownerEmail?.toLowerCase() === email ||
           c.invitedEmails?.map(e => e.toLowerCase()).includes(email)
         );
 
         if (allowedComps.length > 0) {
-          setCompaniesState(allowedComps);
+          setCompaniesState(prev => [...prev.filter(c => !allowedComps.some(a => a.id === c.id)), ...allowedComps]);
           setActiveCompanyId(prev => {
             const role = user?.role || 'Staff';
             if (role === 'Staff') {
@@ -1545,6 +1577,7 @@ export default function App() {
     };
 
     loadCompanies();
+    return () => { cancelled = true; };
   }, [user, pendingGoogleUser]);
 
   // Listen to the active user's staff record if they are staff to handle real-time deactivation/deletion
@@ -1603,14 +1636,14 @@ export default function App() {
     if (!dataLoaded) return;
 
     const dataToSave = {
-      companies,
+      companies: allCompanies,
       activeCompanyId,
       companyData,
-      staffList,
-      attendance,
-      reports,
-      timesheets,
-      payroll,
+      staffList: allStaffList,
+      attendance: allAttendance,
+      reports: allReports,
+      timesheets: allTimesheets,
+      payroll: allPayroll,
       usedKeys
     };
 
@@ -1814,7 +1847,7 @@ export default function App() {
 
   // Automatic punch-in and timesheet registration for staff on system startup
   useEffect(() => {
-    if (!user || user.role !== 'Staff' || !dataLoaded) return;
+    if (!allowed || !user || user.role !== 'Staff' || !dataLoaded) return;
 
     const todayStr = getTodayDateString();
     const hasPunchedToday = attendanceRef.current.some(a => a.staffId === user.id && a.date === todayStr);
@@ -1850,9 +1883,11 @@ export default function App() {
 
       console.log(`Auto-attendance and timesheet created for staff member: ${user.name}`);
     }
-  }, [user, dataLoaded]);
+  }, [user, dataLoaded, allowed]);
 
   const handleSwitchCompany = (newCompanyId: string) => {
+    if (!mayOpen(user, companies.find(c => c.id === newCompanyId))) return;
+    refreshId.current++;
     setActiveCompanyId(newCompanyId);
     setActiveTab('dashboard');
     setSelectedTaskId(null);
@@ -1940,7 +1975,7 @@ export default function App() {
       // 1. Flush any pending offline queue items to Cloudflare D1
       await requireSynced();
 
-      if (!await refreshCompany()) throw new Error('Data changed during refresh. Retry sync.');
+      if (!await refreshCompany(true)) throw new Error('Data changed during refresh. Retry sync.');
 
       alert("Cloudflare D1 Database sync complete. Local pending queue successfully flushed.");
     } catch (err: any) {
@@ -1994,6 +2029,18 @@ export default function App() {
           reports: reports,
           timesheets: timesheets
         };
+      }
+
+      // Only migrate a whole local file if every source company belongs to this admin.
+      const permitted = new Set(companies.map(company => company.id));
+      const sourceIds = [
+        ...(localData.companies || []).map((company: Company) => company.id),
+        ...Object.keys(localData.companyData || {}),
+        ...['staffList','attendance','reports','timesheets'].flatMap(field =>
+          (localData[field] || []).map((row: any) => row.companyId))
+      ];
+      if (user?.role !== 'Admin' || sourceIds.some(id => !id || !permitted.has(id))) {
+        throw new Error('Some local records have an unknown or inaccessible company. No migration started.');
       }
 
       // 2. Migrate Companies
@@ -2114,6 +2161,7 @@ export default function App() {
   };
 
   const handleImportDummyData = async () => {
+    if (activeCompanyId && !allowed) return;
     let targetCompanyId = activeCompanyId;
     if (!targetCompanyId) {
       if (companies.length > 0) {
@@ -2128,7 +2176,8 @@ export default function App() {
           hasGst: true,
           createdAt: new Date().toLocaleDateString('en-GB')
         };
-        setCompaniesState([demoCompany]);
+        demoCompany.ownerEmail = user?.email;
+        setCompaniesState(prev => [...prev, demoCompany]);
         targetCompanyId = newCompId;
         setActiveCompanyId(newCompId);
       }
@@ -2153,11 +2202,11 @@ export default function App() {
         };
       });
 
-      setStaffListState(prev => [...prev, ...dummy.staffList]);
-      setAttendanceState(prev => [...prev, ...dummy.attendance]);
-      setReportsState(prev => [...prev, ...dummy.reports]);
-      setTimesheetsState(prev => [...prev, ...dummy.timesheets]);
-      setPayrollState(prev => [...prev, ...dummy.payroll]);
+      setStaffListState(prev => [...prev, ...dummy.staffList.map(row => ({ ...row, companyId: targetCompanyId }))]);
+      setAttendanceState(prev => [...prev, ...dummy.attendance.map(row => ({ ...row, companyId: targetCompanyId }))]);
+      setReportsState(prev => [...prev, ...dummy.reports.map(row => ({ ...row, companyId: targetCompanyId }))]);
+      setTimesheetsState(prev => [...prev, ...dummy.timesheets.map(row => ({ ...row, companyId: targetCompanyId }))]);
+      setPayrollState(prev => [...prev, ...dummy.payroll.map(row => ({ ...row, companyId: targetCompanyId }))]);
 
       // Persist immediately to local storage backup
       try {
@@ -2174,11 +2223,11 @@ export default function App() {
             documents: [...(curData.documents || []), ...dummy.documents]
           }
         };
-        const updatedStaffList = [...staffList, ...dummy.staffList];
-        const updatedAttendance = [...attendance, ...dummy.attendance];
-        const updatedReports = [...reports, ...dummy.reports];
-        const updatedTimesheets = [...timesheets, ...dummy.timesheets];
-        const updatedPayroll = [...payroll, ...dummy.payroll];
+        const updatedStaffList = [...allStaffList, ...dummy.staffList.map(row => ({ ...row, companyId: targetCompanyId }))];
+        const updatedAttendance = [...allAttendance, ...dummy.attendance.map(row => ({ ...row, companyId: targetCompanyId }))];
+        const updatedReports = [...allReports, ...dummy.reports.map(row => ({ ...row, companyId: targetCompanyId }))];
+        const updatedTimesheets = [...allTimesheets, ...dummy.timesheets.map(row => ({ ...row, companyId: targetCompanyId }))];
+        const updatedPayroll = [...allPayroll, ...dummy.payroll.map(row => ({ ...row, companyId: targetCompanyId }))];
 
         const payload = {
           ...localParsed,
@@ -2382,11 +2431,12 @@ export default function App() {
       profile.email.toLowerCase().includes('playstore') || 
       profile.email.toLowerCase().includes('test');
 
-    let company = isGuestUser ? DEMO_COMPANIES[0] : (profile.company || companies.find(c => c.ownerEmail?.toLowerCase() === profile.email.toLowerCase()));
-    if (!company && !isGuestUser && companies.length > 0) {
-      company = companies[0];
-    }
-    if (!company && !isGuestUser) {
+    const loginEmail = profile.email.toLowerCase();
+    const owns = (company?: Company) => company?.ownerEmail?.toLowerCase() === loginEmail;
+    let company = isGuestUser ? DEMO_COMPANIES[0] : (owns(profile.company) ? profile.company : companies.find(owns));
+    const knownStaff = allStaffList.some(member => member.email?.toLowerCase() === loginEmail && member.companyId);
+    const invited = companies.some(c => c.invitedEmails?.some(e => e.toLowerCase() === loginEmail));
+    if (!company && !isGuestUser && !knownStaff && !invited) {
       const autoCompany: Company = {
         id: 'company_' + Date.now(),
         name: profile.name ? `${profile.name}'s Firm` : 'Office Boy Firm',
@@ -2395,7 +2445,7 @@ export default function App() {
         invitedEmails: []
       };
       company = autoCompany;
-      setCompaniesState([autoCompany]);
+      setCompaniesState(prev => [...prev, autoCompany]);
     }
     if (company) {
       const loggedInUser: User = {
@@ -2443,7 +2493,7 @@ export default function App() {
     }
 
     const staffCompany = companies.find(c => c.invitedEmails?.some(e => e.toLowerCase() === profile.email.toLowerCase()));
-    const pendingStaff = staffList.find(s => s.email?.toLowerCase() === profile.email.toLowerCase());
+    const pendingStaff = allStaffList.find(s => s.companyId && s.email?.toLowerCase() === profile.email.toLowerCase());
 
     if (staffCompany || pendingStaff) {
       let finalStaff: Staff;
@@ -2473,7 +2523,7 @@ export default function App() {
           role: 'Staff',
           email: profile.email,
           specialization: 'Generalist',
-          companyId: activeCompanyId,
+          companyId: staffCompany?.id || activeCompanyId,
           permissions: { ...DEFAULT_STAFF_PERMISSIONS }
         };
 
@@ -2481,7 +2531,8 @@ export default function App() {
         finalStaff = newStaffMember;
       }
 
-      const activeCompId = staffCompany?.id || companies[0]?.id || 'my-company';
+      const activeCompId = finalStaff.companyId || staffCompany?.id;
+      if (!activeCompId) return;
 
       const loggedInUser: User = {
         id: finalStaff.id,
@@ -2589,15 +2640,7 @@ export default function App() {
         // 1. Fetch companies to check for Admin ownership or invite
         const companyRows = await fetchDocs('companies');
         let company = companyRows.find((c: any) => c.ownerEmail?.toLowerCase() === email) as Company | undefined;
-        if (!company && profile.company) {
-          company = profile.company;
-        }
-        if (!company && companyRows.length > 0) {
-          company = companyRows[0];
-        }
-        if (!company && companies.length > 0) {
-          company = companies[0];
-        }
+        if (!company && profile.company?.ownerEmail?.toLowerCase() === email) company = profile.company;
 
         if (company) {
           const loggedInUser: User = {
@@ -2775,7 +2818,8 @@ export default function App() {
         }
 
         // 4. Log in as a new Admin and link company workspace
-        const fallbackComp = profile.company || companyRows[0] || companies[0];
+        const fallbackComp = companies.find(c => c.ownerEmail?.toLowerCase() === email);
+        if (!fallbackComp) setActiveCompanyId('');
         const newAdminUser: User = {
           id: `admin-${profile.email}`,
           name: profile.name,
@@ -2855,6 +2899,7 @@ export default function App() {
 
     if (isSupabaseInitialized()) {
       try {
+        setCompaniesState(prev => [...prev, newCompany]);
         await saveDoc('companies', companyId, newCompany);
         await saveDoc('keys', keyUsed, { usedBy: pendingGoogleUser.email, usedAt: new Date().toISOString() });
       } catch (e) {
@@ -3017,6 +3062,7 @@ export default function App() {
   };
 
   const handleOnboardingCompanyCreated = (newCompany: Company) => {
+    if (!newCompany.ownerEmail && user?.email) newCompany = { ...newCompany, ownerEmail: user.email };
     setCompaniesState(prev => [...prev, newCompany]);
     setActiveCompanyId(newCompany.id);
     setCompanyData(prev => ({
@@ -3034,7 +3080,7 @@ export default function App() {
   };
 
   const handleDeleteProfile = async () => {
-    if (!user) return;
+    if (!user || !allowed) return;
 
     const confirmDelete = window.confirm(
       "WARNING: This will permanently delete your account, company, and all associated workspace data (tasks, clients, invoices, staff) from the database. This action CANNOT be undone.\n\nAre you sure you want to proceed?"
@@ -3059,7 +3105,7 @@ export default function App() {
           }
         } else if (user.role === 'Staff') {
           // Delete staff member record
-          await deleteDoc('staff', user.id);
+          await deleteDoc('staff', user.id, user.companyId);
 
           // Remove them from company's invited list if present
           if (activeCompanyId) {
@@ -3698,7 +3744,7 @@ export default function App() {
     }
   };
 
-  const activeCompany = companies.find(c => c.id === activeCompanyId) || companies[0];
+  const activeCompany = allowed ? selectedCompany : undefined;
 
   const searchResults = (() => {
     if (!globalSearchQuery.trim()) return null;
